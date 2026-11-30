@@ -23,6 +23,8 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"text/template"
@@ -32,6 +34,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )
@@ -1528,6 +1531,71 @@ func TestHTTPProtocolInvalid(t *testing.T) {
 
 	tags, _ := task.GetResults()
 	assert.Equal(t, "OK", tags["status"])
+}
+
+func TestHTTPEnvironmentProxy(t *testing.T) {
+	const (
+		childEnv      = "CLIUTILS_HTTP_PROXY_TEST_CHILD"
+		httpProxy     = "http://http-proxy.example:8080"
+		httpsProxy    = "http://https-proxy.example:8080"
+		explicitProxy = "http://task-proxy.example:8080"
+	)
+	if os.Getenv(childEnv) != "1" {
+		// net/http caches the proxy environment for the lifetime of the process.
+		command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHTTPEnvironmentProxy$")
+		command.Env = append(os.Environ(), childEnv+"=1", "REQUEST_METHOD=",
+			"HTTP_PROXY="+httpProxy, "HTTPS_PROXY="+httpsProxy, "NO_PROXY=direct.example")
+		output, err := command.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	cases := []struct {
+		name     string
+		protocol string
+		target   string
+		explicit *HTTPOptProxy
+		want     string
+	}{
+		{name: "default", target: "https://target.example", want: httpsProxy},
+		{name: "http/1.1 with HTTP", protocol: ProtocolHTTP11, target: "http://target.example", want: httpProxy},
+		{name: "http/1.1 with HTTPS", protocol: ProtocolHTTP11, target: "https://target.example", want: httpsProxy},
+		{name: "http/2", protocol: ProtocolHTTP2, target: "https://target.example", want: httpsProxy},
+		{name: "http/2-only with HTTPS", protocol: ProtocolHTTP2Only, target: "https://target.example", want: httpsProxy},
+		{name: "NO_PROXY", protocol: ProtocolHTTP11, target: "https://direct.example"},
+		{
+			name: "explicit proxy overrides environment", target: "https://target.example",
+			explicit: &HTTPOptProxy{URL: explicitProxy}, want: explicitProxy,
+		},
+		{
+			name: "explicit proxy overrides NO_PROXY", target: "https://direct.example",
+			explicit: &HTTPOptProxy{URL: explicitProxy}, want: explicitProxy,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &HTTPTask{
+				URL:            tc.target,
+				AdvanceOptions: &HTTPAdvanceOption{Protocol: tc.protocol, Proxy: tc.explicit},
+				SuccessWhen:    []*HTTPSuccess{{ResponseTime: "1s"}},
+			}
+			require.NoError(t, task.init())
+
+			transport, ok := task.cli.Transport.(*http.Transport)
+			require.True(t, ok)
+			require.NotNil(t, transport.Proxy)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil)
+			require.NoError(t, err)
+			proxy, err := transport.Proxy(req)
+			require.NoError(t, err)
+			if tc.want == "" {
+				assert.Nil(t, proxy)
+				return
+			}
+			require.NotNil(t, proxy)
+			assert.Equal(t, tc.want, proxy.String())
+		})
+	}
 }
 
 func TestHTTP3WithProxyRejected(t *testing.T) {

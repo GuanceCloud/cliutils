@@ -674,6 +674,7 @@ func (t *HTTPTask) init() error {
 			t.cli = &http.Client{
 				Timeout: httpTimeout,
 				Transport: &http.Transport{
+					Proxy:             http.ProxyFromEnvironment,
 					TLSClientConfig:   http2OnlyTLS,
 					ForceAttemptHTTP2: true,
 				},
@@ -683,6 +684,7 @@ func (t *HTTPTask) init() error {
 		t.cli = &http.Client{
 			Timeout: httpTimeout,
 			Transport: &http.Transport{
+				Proxy:             http.ProxyFromEnvironment,
 				TLSClientConfig:   tlsConfig,
 				ForceAttemptHTTP2: true,
 			},
@@ -691,6 +693,7 @@ func (t *HTTPTask) init() error {
 		t.cli = &http.Client{
 			Timeout: httpTimeout,
 			Transport: &http.Transport{
+				Proxy:             http.ProxyFromEnvironment,
 				TLSClientConfig:   tlsConfig,
 				ForceAttemptHTTP2: false,
 			},
@@ -699,6 +702,7 @@ func (t *HTTPTask) init() error {
 		t.cli = &http.Client{
 			Timeout: httpTimeout,
 			Transport: &http.Transport{
+				Proxy:             http.ProxyFromEnvironment,
 				TLSClientConfig:   tlsConfig,
 				ForceAttemptHTTP2: true,
 			},
