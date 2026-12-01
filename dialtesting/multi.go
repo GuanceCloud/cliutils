@@ -181,7 +181,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		}
 		// inject custom vars
 		task.SetCustomVars(t.ConfigVars)
-		err = task.RenderTemplateAndInit(nil)
+		err = task.RenderTemplateAndInit(t.globalVars)
 		if err != nil {
 			err = fmt.Errorf("init http step task failed: %w", err)
 		} else {
@@ -312,7 +312,31 @@ func (t *MultiTask) run() error {
 	return nil
 }
 
+func (t *MultiTask) checkVariableNames() error {
+	used := make(map[string]bool)
+	for _, v := range t.ConfigVars {
+		if v != nil && v.Type == TypeVariableGlobal {
+			used[v.Name] = true
+		}
+	}
+	for i, step := range t.Steps {
+		if step == nil {
+			return fmt.Errorf("invalid null step %d", i+1)
+		}
+		for _, v := range step.ExtractedVars {
+			if used[v.Name] {
+				return fmt.Errorf("step %d: duplicate variable %s", i+1, v.Name)
+			}
+			used[v.Name] = true
+		}
+	}
+	return nil
+}
+
 func (t *MultiTask) check() error {
+	if err := t.checkVariableNames(); err != nil {
+		return err
+	}
 	for _, step := range t.Steps {
 		if step.Retry != nil {
 			if step.Retry.Retry < 0 || step.Retry.Retry > 5 {

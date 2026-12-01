@@ -374,12 +374,18 @@ func (t *SSLTask) renderTemplate(fm template.FuncMap) error {
 	if text, err := t.GetParsedString(task.Host, fm); err != nil {
 		return fmt.Errorf("render host failed: %w", err)
 	} else {
+		if len(t.globalVars) > 0 && hasTemplateTags(task.Host) && !validSharedHost(text) {
+			return errors.New("invalid rendered host")
+		}
 		t.Host = text
 	}
 
 	if text, err := t.GetParsedString(task.Port, fm); err != nil {
 		return fmt.Errorf("render port failed: %w", err)
 	} else {
+		if len(t.globalVars) > 0 && hasTemplateTags(task.Port) && !validSharedPort(text) {
+			return errors.New("rendered port must be a decimal integer from 1 to 65535")
+		}
 		t.Port = text
 	}
 

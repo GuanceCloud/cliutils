@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -748,11 +749,9 @@ func compactBrowserSteps(steps []browserDialStep) []browserDialStep {
 
 func (t *BrowserTask) displayReasons(reasons []string) []string {
 	if displayError := t.displayRunnerError(); displayError != "" {
-		raw := strings.Join(reasons, ";")
-		if raw == "" {
-			raw = t.runnerErrorText()
+		if !t.hasSecureSharedValue() {
+			logger.Warnf("browser runner error: %s", t.runnerErrorText())
 		}
-		logger.Warnf("browser runner error sanitized for dialtesting result: %s", raw)
 		return []string{displayError}
 	}
 	return reasons
@@ -833,7 +832,15 @@ func (t *BrowserTask) check() error {
 	if strings.TrimSpace(t.BrowserConfig) == "" {
 		return errors.New("browser_config should not be empty")
 	}
-	cfg, err := t.parseBrowserConfig()
+	var cfg browserConfig
+	var err error
+	if t.rawTask == nil && t.Task != nil && len(t.GetGlobalVars()) > 0 {
+		// An unquoted {{URL}} is not yet a YAML string. Validate the script
+		// structure here, then validate the actual target before execution.
+		err = yaml.Unmarshal([]byte(browserTemplateAction.ReplaceAllString(t.BrowserConfig, "template")), &cfg)
+	} else {
+		cfg, err = t.parseBrowserConfig()
+	}
 	if err != nil {
 		return fmt.Errorf("parse browser_config failed: %w", err)
 	}
@@ -933,11 +940,23 @@ func (t *BrowserTask) renderTemplate(fm template.FuncMap) error {
 		return errors.New("raw task is nil")
 	}
 
-	browserConfig, err := t.GetParsedString(t.rawTask.BrowserConfig, fm)
+	browserConfig, err := t.renderBrowserConfig(t.rawTask.BrowserConfig, fm)
 	if err != nil {
 		return fmt.Errorf("render browser_config failed: %w", err)
 	}
 	t.BrowserConfig = browserConfig
+	if len(t.globalVars) > 0 {
+		cfg, err := t.parseBrowserConfig()
+		if err != nil {
+			return errors.New("invalid browser configuration")
+		}
+		if cfg.Target != "" {
+			addr, err := url.Parse(cfg.Target)
+			if err != nil || addr.Hostname() == "" || (addr.Scheme != "http" && addr.Scheme != "https") {
+				return errors.New("invalid browser target URL")
+			}
+		}
+	}
 
 	url, err := t.GetParsedString(t.rawTask.URL, fm)
 	if err != nil {

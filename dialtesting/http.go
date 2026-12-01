@@ -16,6 +16,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -611,6 +612,10 @@ func (t *HTTPTask) setupAdvanceOpts(req *http.Request) error {
 }
 
 func (t *HTTPTask) init() error {
+	if t.cli != nil {
+		t.cli.CloseIdleConnections()
+		t.closeHTTP3Transport()
+	}
 	httpTimeout := DefaultHTTPTimeout
 
 	// advance options
@@ -998,6 +1003,12 @@ func (t *HTTPTask) renderTemplate(fm template.FuncMap) error {
 		return fmt.Errorf("render url failed: %w", err)
 	} else {
 		t.URL = url
+		if len(t.globalVars) > 0 && hasTemplateTags(task.URL) {
+			req, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil || req.URL.Hostname() == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+				return errors.New("invalid rendered HTTP URL")
+			}
+		}
 	}
 
 	// success when
@@ -1042,6 +1053,9 @@ func (t *HTTPTask) renderRequestBody(requestBody *HTTPOptBody, fm template.FuncM
 	if text, err := t.GetParsedString(requestBody.Body, fm); err != nil {
 		return fmt.Errorf("render request body failed: %w", err)
 	} else {
+		if len(t.globalVars) > 0 && strings.EqualFold(requestBody.BodyType, "application/json") && !json.Valid([]byte(text)) {
+			return errors.New("rendered request body is invalid JSON")
+		}
 		t.AdvanceOptions.RequestBody.Body = text
 	}
 
