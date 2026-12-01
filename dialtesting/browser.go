@@ -376,7 +376,7 @@ func (t *BrowserTask) runBrowserDial(parent context.Context, path string, viewpo
 		LoadFonts:           strings.EqualFold(t.GetOption()[optionBrowserLoadFonts], "true"),
 		AllowNoSandbox:      strings.EqualFold(t.GetOption()[optionBrowserAllowNoSandbox], "true"),
 		StartupTimeout:      5 * time.Second,
-		ScreenshotOnFailure: t.AdvanceOptions != nil && t.AdvanceOptions.ScreenshotOnFailure,
+		ScreenshotOnFailure: t.AdvanceOptions != nil && t.AdvanceOptions.ScreenshotOnFailure && !t.hasSecureSharedValue(),
 		ViewportWidth:       viewport.Width,
 		ViewportHeight:      viewport.Height,
 		Headers:             t.embeddedHeaders(),

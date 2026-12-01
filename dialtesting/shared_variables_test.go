@@ -102,6 +102,18 @@ func TestSharedDNSAndNetPath(t *testing.T) {
 	})
 }
 
+func TestSharedMultiLegacyExtractionNames(t *testing.T) {
+	step := &MultiStep{Type: "http", TaskString: `{"method":"GET","url":"https://example.test","success_when":[{}]}`,
+		ExtractedVars: []MultiExtractedVar{{Name: "result", Field: "result"}}}
+	child := &MultiTask{Task: &Task{}, Steps: []*MultiStep{step, step}}
+	task, err := NewTask("", child)
+	require.NoError(t, err)
+	require.NoError(t, task.CheckTask())
+	require.NoError(t, task.RenderTemplateAndInit(nil))
+	child.ConfigVars = []*ConfigVar{{ID: "s", Type: TypeVariableGlobal, Name: "result"}}
+	require.ErrorContains(t, task.CheckTask(), "duplicate variable result")
+}
+
 func TestSharedMultiExecutionSnapshot(t *testing.T) {
 	values := map[string]Variable{"id": {Value: "first"}}
 	headers := make(chan string, 2)

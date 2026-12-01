@@ -313,10 +313,10 @@ func (t *MultiTask) run() error {
 }
 
 func (t *MultiTask) checkVariableNames() error {
-	used := make(map[string]bool)
+	shared := make(map[string]bool)
 	for _, v := range t.ConfigVars {
-		if v != nil && v.Type == TypeVariableGlobal {
-			used[v.Name] = true
+		if v != nil && v.Type == TypeVariableGlobal && v.ID != "" {
+			shared[v.Name] = true
 		}
 	}
 	for i, step := range t.Steps {
@@ -324,10 +324,9 @@ func (t *MultiTask) checkVariableNames() error {
 			return fmt.Errorf("invalid null step %d", i+1)
 		}
 		for _, v := range step.ExtractedVars {
-			if used[v.Name] {
+			if shared[v.Name] {
 				return fmt.Errorf("step %d: duplicate variable %s", i+1, v.Name)
 			}
-			used[v.Name] = true
 		}
 	}
 	return nil
