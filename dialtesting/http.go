@@ -601,7 +601,7 @@ func (t *HTTPTask) setupAdvanceOpts(req *http.Request) error {
 	}
 
 	// proxy headers
-	if opt.Proxy != nil { // see https://stackoverflow.com/a/14663620/342348
+	if opt.Proxy != nil && opt.Proxy.URL != "" { // see https://stackoverflow.com/a/14663620/342348
 		for k, v := range opt.Proxy.Headers {
 			req.Header.Add(k, v)
 		}
@@ -734,7 +734,7 @@ func (t *HTTPTask) init() error {
 			return fmt.Errorf("HTTP/3 does not support proxy configuration")
 		}
 
-		if opt.Proxy != nil { // see https://stackoverflow.com/a/14663620/342348
+		if opt.Proxy != nil && opt.Proxy.URL != "" { // see https://stackoverflow.com/a/14663620/342348
 			proxyURL, err := url.Parse(opt.Proxy.URL)
 			if err != nil {
 				return err

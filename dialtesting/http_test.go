@@ -1536,15 +1536,20 @@ func TestHTTPProtocolInvalid(t *testing.T) {
 func TestHTTPEnvironmentProxy(t *testing.T) {
 	const (
 		childEnv      = "CLIUTILS_HTTP_PROXY_TEST_CHILD"
-		httpProxy     = "http://http-proxy.example:8080"
 		httpsProxy    = "http://https-proxy.example:8080"
 		explicitProxy = "http://task-proxy.example:8080"
 	)
 	if os.Getenv(childEnv) != "1" {
+		httpProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Empty(t, r.Header.Get("X-Proxy-Only"))
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpProxy.Close()
+
 		// net/http caches the proxy environment for the lifetime of the process.
 		command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHTTPEnvironmentProxy$")
 		command.Env = append(os.Environ(), childEnv+"=1", "REQUEST_METHOD=",
-			"HTTP_PROXY="+httpProxy, "HTTPS_PROXY="+httpsProxy, "NO_PROXY=direct.example")
+			"HTTP_PROXY="+httpProxy.URL, "HTTPS_PROXY="+httpsProxy, "NO_PROXY=direct.example")
 		output, err := command.CombinedOutput()
 		require.NoError(t, err, "%s", output)
 		return
@@ -1558,7 +1563,7 @@ func TestHTTPEnvironmentProxy(t *testing.T) {
 		want     string
 	}{
 		{name: "default", target: "https://target.example", want: httpsProxy},
-		{name: "http/1.1 with HTTP", protocol: ProtocolHTTP11, target: "http://target.example", want: httpProxy},
+		{name: "http/1.1 with HTTP", protocol: ProtocolHTTP11, target: "http://target.example", want: os.Getenv("HTTP_PROXY")},
 		{name: "http/1.1 with HTTPS", protocol: ProtocolHTTP11, target: "https://target.example", want: httpsProxy},
 		{name: "http/2", protocol: ProtocolHTTP2, target: "https://target.example", want: httpsProxy},
 		{name: "http/2-only with HTTPS", protocol: ProtocolHTTP2Only, target: "https://target.example", want: httpsProxy},
@@ -1594,6 +1599,44 @@ func TestHTTPEnvironmentProxy(t *testing.T) {
 			}
 			require.NotNil(t, proxy)
 			assert.Equal(t, tc.want, proxy.String())
+		})
+	}
+	testHTTPEmptyProxyURL(t)
+}
+
+func testHTTPEmptyProxyURL(t *testing.T) {
+	t.Helper()
+
+	for _, tc := range []struct {
+		name  string
+		proxy string
+	}{
+		{name: "empty proxy object", proxy: `{}`},
+		{name: "empty proxy URL", proxy: `{"url":""}`},
+		{name: "empty proxy URL with headers", proxy: `{"url":"","headers":{"X-Proxy-Only":"sentinel"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := fmt.Sprintf(`{
+				"external_id": "empty-proxy-test",
+				"frequency": "1s",
+				"url": "http://target.example",
+				"method": "GET",
+				"advance_options": {
+					"protocol": "http/1.1",
+					"request_timeout": "2s",
+					"proxy": %s
+				},
+				"success_when": [{"status_code":[{"is":"200"}]}]
+			}`, tc.proxy)
+			task, err := NewTask(raw, &HTTPTask{})
+			require.NoError(t, err)
+			require.NoError(t, task.Check())
+			t.Cleanup(task.Stop)
+			require.NoError(t, task.Run())
+
+			tags, fields := task.GetResults()
+			require.Equal(t, http.StatusOK, fields["status_code"], "task failure: %v", fields["fail_reason"])
+			assert.Equal(t, "OK", tags["status"])
 		})
 	}
 }
