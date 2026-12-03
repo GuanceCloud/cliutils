@@ -30,6 +30,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 )
 
@@ -1077,16 +1078,49 @@ func (t *HTTPTask) renderRequestBody(requestBody *HTTPOptBody, fm template.FuncM
 	return nil
 }
 
+// Rebuild headers from the original templates so a renamed header cannot
+// survive a variable update on the next run.
+func (t *Task) renderRequestHeaders(headers map[string]string, fm template.FuncMap) (map[string]string, error) {
+	if len(headers) == 0 {
+		return headers, nil
+	}
+	rendered := make(map[string]string, len(headers))
+	dynamicNames := make(map[string]bool, len(headers))
+	for key, value := range headers {
+		name := key
+		dynamic := strings.Contains(key, "{{")
+		if dynamic {
+			text, err := t.GetParsedString(key, fm)
+			if err != nil {
+				return nil, fmt.Errorf("render header name failed: %w", err)
+			}
+			if !httpguts.ValidHeaderFieldName(text) {
+				return nil, errors.New("invalid rendered header name")
+			}
+			name = http.CanonicalHeaderKey(text)
+		}
+		// Preserve existing static headers that differ only in case.
+		canonical := http.CanonicalHeaderKey(name)
+		if previousDynamic, exists := dynamicNames[canonical]; exists && (previousDynamic || dynamic) {
+			return nil, errors.New("duplicate rendered header name")
+		}
+		dynamicNames[canonical] = dynamic
+		text, err := t.GetParsedString(value, fm)
+		if err != nil {
+			return nil, fmt.Errorf("render header failed: %w", err)
+		}
+		rendered[name] = text
+	}
+	return rendered, nil
+}
+
 func (t *HTTPTask) renderRequestOptions(requestOpt *HTTPOptRequest, fm template.FuncMap) error {
 	if requestOpt != nil {
-		// header
-		for k, v := range requestOpt.Headers {
-			if text, err := t.GetParsedString(v, fm); err != nil {
-				return fmt.Errorf("render header failed: %w", err)
-			} else {
-				t.AdvanceOptions.RequestOptions.Headers[k] = text
-			}
+		headers, err := t.renderRequestHeaders(requestOpt.Headers, fm)
+		if err != nil {
+			return err
 		}
+		t.AdvanceOptions.RequestOptions.Headers = headers
 
 		// cookies
 		if text, err := t.GetParsedString(requestOpt.Cookies, fm); err != nil {

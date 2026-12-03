@@ -15,8 +15,70 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSharedRequestHeaderNames(t *testing.T) {
+	for _, class := range []string{ClassHTTP, ClassWebsocket} {
+		t.Run(class, func(t *testing.T) {
+			received := make(chan http.Header, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- r.Header.Clone()
+				if class == ClassWebsocket {
+					upgrader := websocket.Upgrader{}
+					conn, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.Close()
+					if _, _, err := conn.ReadMessage(); err != nil {
+						t.Error(err)
+						return
+					}
+					if err := conn.WriteMessage(websocket.TextMessage, []byte("ok")); err != nil {
+						t.Error(err)
+					}
+				}
+			}))
+			defer server.Close()
+			url := server.URL
+			if class == ClassWebsocket {
+				url = strings.Replace(url, "http:", "ws:", 1)
+			}
+			child, err := CreateTaskChild(class)
+			require.NoError(t, err)
+			task, err := NewTask(`{
+				"url":"`+url+`", "method":"GET", "message":"hello", "success_when":[{"response_message":[{"is":"ok"}]}],
+				"config_vars":[{"type":"global","id":"key","name":"KEY"},{"name":"VAL","value":"sample"}],
+				"advance_options":{"request_options":{"headers":{"{{KEY}}":"prefix-{{VAL}}","X-{{VAL}}":"fixed"}}}
+			}`, child)
+			require.NoError(t, err)
+			require.NoError(t, task.CheckTask())
+			require.ErrorContains(t, task.RenderTemplateAndInit(nil), "request_options.headers")
+			for _, name := range []string{"", "bad name", "bad\r\nname", "x-SAMPLE"} {
+				require.Error(t, task.RenderTemplateAndInit(map[string]Variable{"key": {Value: name}}))
+			}
+			for _, name := range []string{"X-First", "X-Second"} {
+				require.NoError(t, task.RenderTemplateAndInit(map[string]Variable{"key": {Value: name, Secure: true}}))
+				require.NoError(t, task.Run())
+				tags, fields := task.GetResults()
+				require.Equal(t, "OK", tags["status"])
+				require.Len(t, received, 1)
+				h := <-received
+				require.Equal(t, "prefix-sample", h.Get(name))
+				require.Equal(t, "fixed", h.Get("X-Sample"))
+				if name == "X-Second" {
+					require.Empty(t, h.Values("X-First"))
+				}
+				data, err := json.Marshal([]any{tags, fields})
+				require.NoError(t, err)
+				require.NotContains(t, string(data), name)
+			}
+		})
+	}
+}
 
 func TestSharedRequestValues(t *testing.T) {
 	var calls atomic.Int32

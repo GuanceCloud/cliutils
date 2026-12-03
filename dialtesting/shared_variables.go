@@ -62,6 +62,9 @@ func findBinding(value any, path string, pattern *regexp.Regexp) string {
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
+			if strings.HasSuffix(path, ".request_options.headers") && pattern.MatchString(key) {
+				return path
+			}
 			if field := findBinding(v[key], path+"."+key, pattern); field != "" {
 				return field
 			}
