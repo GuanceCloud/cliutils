@@ -443,7 +443,6 @@ func (t *Task) GetResults() (tags map[string]string, fields map[string]interface
 
 	if t.hasSecureSharedValue() {
 		t.protectSharedResult(tags, fields)
-		tags["name"] = t.Name
 	}
 	return tags, fields
 }

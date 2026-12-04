@@ -148,8 +148,11 @@ func TestSharedDNSAndNetPath(t *testing.T) {
 		_, err := NewTask("", task)
 		require.NoError(t, err)
 		require.NoError(t, task.CheckTask())
-		require.NoError(t, task.RenderTemplateAndInit(map[string]Variable{"d": {Value: "www.example.test"}, "s": {Value: "127.0.0.1"}}))
-		dnsAssertRun(t, task, true)
+		require.NoError(t, task.RenderTemplateAndInit(map[string]Variable{"d": {Value: "www.example.test", Secure: true}, "s": {Value: "127.0.0.1"}}))
+		fields := dnsAssertRun(t, task, true)
+		tags, _ := task.GetResults()
+		require.Equal(t, "{{DOMAIN}}", tags["domain"])
+		require.NotContains(t, resultJSON([]any{tags, fields}), "www.example.test")
 	})
 	t.Run("NETPATH", func(t *testing.T) {
 		raw := strings.Replace(validNetPathTaskJSON(), `"host": "example.com"`, `"host": "{{host}}"`, 1)
@@ -158,9 +161,22 @@ func TestSharedDNSAndNetPath(t *testing.T) {
 		task, err := NewTask(raw, child)
 		require.NoError(t, err)
 		require.NoError(t, task.CheckTask())
-		require.NoError(t, task.RenderTemplateAndInit(map[string]Variable{"host-id": {Value: "example.test"}, "port-id": {Value: "080"}}))
+		require.NoError(t, task.RenderTemplateAndInit(map[string]Variable{
+			"host-id": {Value: "example.test", Secure: true},
+			"port-id": {Value: "080", Secure: true},
+		}))
 		require.Equal(t, "example.test", child.Host)
 		require.Equal(t, "8080", child.Port)
+		child.SetExecutor(&testNetPathExecutor{
+			tags:   map[string]string{"dest_host": child.Host, "dest_port": child.Port},
+			fields: map[string]any{"traceroute": `[{"host":"example.test","ttl":1}]`, "dst_port": 8080, "hops": 1},
+		})
+		tags, fields := task.GetResults()
+		require.Equal(t, "{{host}}", tags["dest_host"])
+		require.Equal(t, "8{{port}}", tags["dest_port"])
+		require.Equal(t, 1, fields["hops"])
+		require.JSONEq(t, `[{"host":"[redacted]","ttl":1}]`, fields["traceroute"].(string))
+		require.NotContains(t, fields, "dst_port")
 	})
 }
 

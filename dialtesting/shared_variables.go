@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -85,59 +84,6 @@ func (t *Task) hasSecureSharedValue() bool {
 		}
 	}
 	return false
-}
-
-// Free-form diagnostics may include a remote echo, an encoded credential or a
-// screenshot. Keep numeric measurements and task identity for secure runs.
-func (t *Task) protectSharedResult(tags map[string]string, fields map[string]interface{}) {
-	for key := range tags {
-		switch key {
-		case "status", "name", "method", "proto", "browser_engine":
-		default:
-			delete(tags, key)
-		}
-	}
-	for key, value := range fields {
-		switch value.(type) {
-		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
-			if strings.Contains(key, "port") {
-				delete(fields, key)
-			}
-		default:
-			switch key {
-			case "traceroute":
-				if trace, ok := value.(string); ok {
-					fields[key] = t.redactSharedTrace(trace)
-				} else {
-					delete(fields, key)
-				}
-			case "fail_reason":
-				if reason, ok := value.(string); !ok || reason != "" {
-					fields[key] = "dialtesting request failed"
-				}
-			case "config_vars": // Contains only binding names, flags and non-secret values.
-			default:
-				delete(fields, key)
-			}
-		}
-	}
-}
-
-// Traceroute contains the actual network path. Scrub endpoint literals in
-// both the plain-text and JSON forms used by the protocol executors.
-func (t *Task) redactSharedTrace(trace string) string {
-	structured := json.Valid([]byte(trace))
-	for _, gv := range t.globalVars {
-		if !gv.Secure || gv.Value == "" {
-			continue
-		}
-		encoded, _ := json.Marshal(gv.Value)
-		trace = strings.NewReplacer(string(encoded[1:len(encoded)-1]), "[redacted]", url.QueryEscape(gv.Value), "[redacted]", url.PathEscape(gv.Value), "[redacted]", gv.Value, "[redacted]").Replace(trace)
-	}
-	if structured && !json.Valid([]byte(trace)) {
-		return "[]"
-	}
-	return trace
 }
 
 func (t *Task) safeSharedError(err error) error {

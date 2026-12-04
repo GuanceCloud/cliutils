@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"text/template"
 	"time"
 )
@@ -109,6 +110,10 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 	}
 
 	steps := []map[string]interface{}{}
+	var scrub *strings.Replacer
+	if t.hasSecureSharedValue() {
+		scrub = t.sharedRedactor()
+	}
 
 	for _, s := range t.Steps {
 		// extraced vars
@@ -122,6 +127,9 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 
 			if !v.Secure {
 				ev.Value = v.Value
+				if scrub != nil {
+					ev.Value = scrub.Replace(ev.Value)
+				}
 			}
 
 			extractedVars = append(extractedVars, ev)
@@ -133,6 +141,15 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 			}
 		}
 		result["extracted_vars"] = extractedVars
+		if scrub != nil {
+			if _, failed := result["fail_reason"]; failed {
+				result["fail_reason"] = sharedFailure
+			}
+			// Skipped steps and initialization failures never call GetResults.
+			if _, executed := result["config_vars"]; !executed {
+				sanitizeSharedConfig(result, scrub)
+			}
+		}
 		steps = append(steps, result)
 	}
 

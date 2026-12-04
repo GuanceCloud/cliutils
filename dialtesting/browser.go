@@ -610,6 +610,12 @@ func (t *BrowserTask) getResults() (tags map[string]string, fields map[string]in
 	result := t.lastViewportResult()
 	name := firstNonEmpty(t.result.Name, cfg.Name, t.Name)
 	target := firstNonEmpty(t.URL, t.result.Target, cfg.Target)
+	// A browser script can use templates in both tag names and values.
+	if t.hasSecureSharedValue() && t.rawTask != nil {
+		display, _ := t.rawTask.parseBrowserConfig()
+		cfg.Tags = display.Tags
+		target = firstNonEmpty(t.rawTask.URL, display.Target, target)
+	}
 	tags = map[string]string{
 		"name":           name,
 		"url":            target,
