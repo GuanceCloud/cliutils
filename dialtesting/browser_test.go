@@ -969,6 +969,42 @@ func TestBrowserTaskRunEmbedded(t *testing.T) {
 	assert.Equal(t, "abc", gotConfig.Cookies[0].Value)
 }
 
+type failingScreenshotEngine struct {
+	fakeBrowserEngine
+	captures int
+}
+
+func (*failingScreenshotEngine) Navigate(context.Context, string) error {
+	return errors.New("navigation failed")
+}
+
+func (e *failingScreenshotEngine) CaptureScreenshot(context.Context, string, bool) (string, error) {
+	e.captures++
+	return "", nil
+}
+
+func TestSharedBrowserFailureScreenshots(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		child := newBrowserTaskForTest()
+		child.ConfigVars = []*ConfigVar{{ID: "s", Name: "START", Type: TypeVariableGlobal}}
+		child.BrowserConfig = "name: test\ntarget: {{START}}\nsteps:\n  - action: goto\n"
+		child.AdvanceOptions = &BrowserAdvanceOption{Engine: "chrome", ScreenshotOnFailure: true}
+		engine := &failingScreenshotEngine{}
+		stubBrowserEngineWithFactory(t, func(context.Context, browserrunner.EngineOptions) (browserrunner.Engine, error) {
+			return engine, nil
+		})
+		task, err := NewTask("", child)
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(map[string]Variable{"s": {Value: "https://example.test", Secure: secure}}))
+		require.NoError(t, task.Run())
+		if secure {
+			require.Zero(t, engine.captures)
+		} else {
+			require.Equal(t, 1, engine.captures)
+		}
+	}
+}
+
 type fakeBrowserEngine struct {
 	config  *browserrunner.BrowserConfig
 	title   string

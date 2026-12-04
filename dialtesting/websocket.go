@@ -122,9 +122,16 @@ func (t *WebsocketTask) init() error {
 		}
 	}
 
+	// CheckTask validates saved templates before the node has their values.
+	if t.rawTask == nil && t.Task != nil && len(t.GetGlobalVars()) > 0 && hasTemplateTags(t.URL) {
+		return nil
+	}
 	if parsedURL, err := url.Parse(t.URL); err != nil {
 		return err
 	} else {
+		if t.Task != nil && len(t.globalVars) > 0 && (parsedURL.Hostname() == "" || (parsedURL.Scheme != "wss" && parsedURL.Scheme != "ws")) {
+			return errors.New("invalid rendered WebSocket URL")
+		}
 		if parsedURL.Port() == "" {
 			port := ""
 			if parsedURL.Scheme == "wss" {
@@ -548,13 +555,11 @@ func (t *WebsocketTask) renderAuth(auth *WebsocketOptAuth, fm template.FuncMap) 
 
 func (t *WebsocketTask) renderRequestOptions(requestOpt *WebsocketOptRequest, fm template.FuncMap) error {
 	if requestOpt != nil {
-		for k, v := range requestOpt.Headers {
-			if text, err := t.GetParsedString(v, fm); err != nil {
-				return fmt.Errorf("render header failed: %w", err)
-			} else {
-				t.AdvanceOptions.RequestOptions.Headers[k] = text
-			}
+		headers, err := t.renderRequestHeaders(requestOpt.Headers, fm)
+		if err != nil {
+			return err
 		}
+		t.AdvanceOptions.RequestOptions.Headers = headers
 	}
 	return nil
 }
