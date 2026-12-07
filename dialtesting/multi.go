@@ -171,7 +171,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 	maxCount := 1
 	interval := time.Millisecond
 
-	var result map[string]interface{}
+	var result map[string]any
 	if step == nil {
 		return nil, errors.New("step should not be nil")
 	}
@@ -184,7 +184,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 	}
 
 	for runCount < maxCount {
-		result = map[string]interface{}{}
+		result = map[string]any{}
 		httpTask := &HTTPTask{}
 		task, err = NewTask(step.TaskString, httpTask)
 		if err != nil {
