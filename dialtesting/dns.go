@@ -91,16 +91,18 @@ type DNSTask struct {
 	SuccessWhen      []*DNSSuccess       `json:"success_when"`
 	SuccessWhenLogic string              `json:"success_when_logic,omitempty"`
 
-	mu         sync.Mutex
-	cancel     context.CancelFunc
-	stopped    bool
-	validator  func(context.Context, net.IP) error
-	resolve    func(context.Context, string) ([]net.IPAddr, error)
-	timeout    time.Duration
-	host       string
-	queryTypes []string
-	result     dnsRunResult
-	rawConfig  string
+	mu                 sync.Mutex
+	cancel             context.CancelFunc
+	stopped            bool
+	validator          func(context.Context, net.IP) error
+	resolve            func(context.Context, string) ([]net.IPAddr, error)
+	resolveSystemDNS   func(context.Context) ([]netip.AddrPort, error)
+	systemDNSValidator func(context.Context, netip.AddrPort) error
+	timeout            time.Duration
+	host               string
+	queryTypes         []string
+	result             dnsRunResult
+	rawConfig          string
 }
 
 var _ TaskChild = (*DNSTask)(nil)
@@ -144,6 +146,28 @@ func dnsName(s string) (string, error) {
 func (t *DNSTask) check() error { return t.prepare(true) }
 func (t *DNSTask) init() error  { return t.prepare(true) }
 
+// UsesSystemDNS reports whether a plain DNS task leaves DNS endpoint selection to the runner.
+func (t *DNSTask) UsesSystemDNS() bool {
+	return usesSystemDNS(t.DNSServer, t.Protocol)
+}
+
+func usesSystemDNS(server, protocol string) bool {
+	switch protocol {
+	case "", "auto", "udp", "tcp":
+		return strings.TrimSpace(server) == ""
+	default:
+		return false
+	}
+}
+
+// SetSystemDNSValidator checks the actual node DNS address and port before any query.
+// When unset, the ordinary IP validator applies.
+func (t *DNSTask) SetSystemDNSValidator(validate func(context.Context, netip.AddrPort) error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.systemDNSValidator = validate
+}
+
 func (t *DNSTask) prepare(allowTemplate bool) error {
 	templated := func(s string) bool { return allowTemplate && hasTemplateTags(s) }
 	var err error
@@ -171,6 +195,13 @@ func (t *DNSTask) prepare(allowTemplate bool) error {
 		return errors.New("invalid DNS success_when_logic")
 	}
 	t.host = t.DNSServer
+	if t.UsesSystemDNS() {
+		if t.Port != "" || t.ServerIP != "" || t.ServerName != "" {
+			return errors.New("dns_server is required with a custom port, server_ip or server_name")
+		}
+		t.host = ""
+		return t.prepareQueryOptions(allowTemplate)
+	}
 	if t.Protocol == "doh" {
 		if err = t.prepareDoH(allowTemplate); err != nil {
 			return err
@@ -219,6 +250,10 @@ func (t *DNSTask) prepare(allowTemplate bool) error {
 			t.ServerName = name
 		}
 	}
+	return t.prepareQueryOptions(allowTemplate)
+}
+
+func (t *DNSTask) prepareQueryOptions(allowTemplate bool) error {
 	if t.DNSOptions == nil {
 		t.DNSOptions = &DNSQueryOptions{}
 	}
@@ -343,6 +378,9 @@ func (t *DNSTask) renderTemplate(fm template.FuncMap) error {
 	if err := json.Unmarshal([]byte(t.rawConfig), &obj); err != nil {
 		return err
 	}
+	raw, _ := obj.(map[string]any)
+	rawServer, _ := raw["dns_server"].(string)
+	rawProtocol, _ := raw["protocol"].(string)
 	var render func(any) (any, error)
 	render = func(v any) (any, error) {
 		switch x := v.(type) {
@@ -381,6 +419,9 @@ func (t *DNSTask) renderTemplate(fm template.FuncMap) error {
 	var next DNSTask
 	if err = json.Unmarshal(data, &next); err != nil {
 		return err
+	}
+	if next.UsesSystemDNS() && !usesSystemDNS(rawServer, rawProtocol) {
+		return errors.New("dns_server rendered to an empty DNS server")
 	}
 	t.Domain, t.DNSServer, t.ServerIP, t.ServerName = next.Domain, next.DNSServer, next.ServerIP, next.ServerName
 	t.Port, t.Timeout, t.Protocol, t.RecordTypes = next.Port, next.Timeout, next.Protocol, next.RecordTypes
@@ -500,7 +541,11 @@ func (t *DNSTask) run() error {
 func (t *DNSTask) selectAddress(ctx context.Context) error {
 	t.mu.Lock()
 	validate := t.validator
+	validateSystem := t.systemDNSValidator
 	t.mu.Unlock()
+	if t.UsesSystemDNS() {
+		return t.selectSystemDNS(ctx, validate, validateSystem)
+	}
 	t.result.BootstrapSource = "system_resolver"
 	ip := net.ParseIP(t.ServerIP)
 	if ip != nil {
