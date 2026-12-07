@@ -88,6 +88,7 @@ type HTTPTask struct {
 }
 
 func (t *HTTPTask) clear() {
+	t.postScriptResult = nil
 	t.dnsParseTime = 0.0
 	t.connectionTime = 0.0
 	t.sslTime = 0.0

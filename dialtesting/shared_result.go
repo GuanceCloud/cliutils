@@ -54,7 +54,7 @@ func (t *Task) protectSharedResult(tags map[string]string, fields map[string]any
 			continue
 		case "fail_reason":
 			if text != "" {
-				fields[key] = sharedFailure
+				fields[key] = safeSharedFailure(text)
 			}
 		case "message":
 			fields[key] = t.sharedMessage(raw, tags, fields, text)
@@ -128,7 +128,8 @@ func (t *Task) sharedMessage(raw map[string]any, tags map[string]string, fields 
 		return original
 	}
 	if tags["status"] == "FAIL" {
-		message["fail_reason"] = sharedFailure
+		reason, _ := fields["fail_reason"].(string)
+		message["fail_reason"] = safeSharedFailure(reason)
 	} else if duration, ok := fields["response_time"]; ok {
 		message["response_time"] = duration
 	}

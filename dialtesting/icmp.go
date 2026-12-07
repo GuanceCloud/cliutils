@@ -420,8 +420,8 @@ func (t *ICMPTask) renderTemplate(fm template.FuncMap) error {
 	if text, err := t.GetParsedString(task.Host, fm); err != nil {
 		return fmt.Errorf("render host failed: %w", err)
 	} else {
-		if len(t.globalVars) > 0 && hasTemplateTags(task.Host) && !validSharedHost(text) {
-			return errors.New("invalid rendered host")
+		if err := t.validateSharedHost(task.Host, text); err != nil {
+			return err
 		}
 		t.Host = text
 	}

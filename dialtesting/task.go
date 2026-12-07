@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"text/template"
@@ -444,6 +445,11 @@ func (t *Task) GetResults() (tags map[string]string, fields map[string]interface
 	if t.hasSecureSharedValue() {
 		t.protectSharedResult(tags, fields)
 	}
+	if multi, ok := t.child.(*MultiTask); ok && multi.lastHTTPStep >= 0 && len(t.globalVars) > 0 {
+		if reason, ok := fields["fail_reason"].(string); ok && isDestinationFailure(reason) {
+			fields["fail_reason"] = fmt.Sprintf("step %d: %s", multi.lastHTTPStep+1, reason)
+		}
+	}
 	return tags, fields
 }
 
@@ -468,13 +474,23 @@ func (t *Task) AccessKey() string {
 }
 
 func (t *Task) CheckTask() error {
-	for _, v := range t.ConfigVars {
+	// Validate drafts here, leaving existing scheduled tasks' rendering order intact.
+	bindings := make(map[string]string)
+	for _, v := range slices.Concat(t.ConfigVars, t.CustomVars) {
 		if v == nil {
 			return errors.New("invalid null variable")
 		}
 		if !isValidVariableName(v.Name) {
 			return fmt.Errorf("invalid variable name %s", v.Name)
 		}
+		id := ""
+		if v.Type == TypeVariableGlobal {
+			id = v.ID
+		}
+		if previous, exists := bindings[v.Name]; exists && previous != id {
+			return fmt.Errorf("%s: config_vars: duplicate variable %s", t.Class(), v.Name)
+		}
+		bindings[v.Name] = id
 	}
 
 	for _, v := range t.ExtractedVars {
@@ -682,6 +698,9 @@ func (t *Task) RenderTemplateAndInit(globalVariables map[string]Variable) error 
 	}
 
 	if err := t.child.renderTemplate(fm); err != nil {
+		if fieldErr, ok := err.(*sharedFieldError); ok {
+			return fieldErr
+		}
 		return fmt.Errorf("render template error: %w", t.safeSharedError(err))
 	}
 
