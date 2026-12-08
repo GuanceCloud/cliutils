@@ -671,14 +671,15 @@ func (t *Task) RenderTemplateAndInit(globalVariables map[string]Variable) error 
 			if v.Type == TypeVariableGlobal && v.ID != "" {
 				gv, ok := globalVariables[v.ID]
 				if !ok {
-					field := t.bindingField(v.Name)
-					missing := &MissingSharedVariableError{t.Class(), field, v.Name}
-					if field != "config_vars" {
-						return missing
+					if _, multi := t.child.(*MultiTask); multi {
+						// Steps render later. Keep draft validation before the first request.
+						if field := t.bindingField(v.Name); field != "config_vars" {
+							return &MissingSharedVariableError{t.Class(), field, v.Name}
+						}
 					}
-					// An unused saved binding still counts as a reference, but a
-					// fixed-value request requires no cached value.
-					fm[v.Name] = func() (string, error) { return "", missing }
+					fm[v.Name] = func() (string, error) {
+						return "", &MissingSharedVariableError{t.Class(), t.bindingField(v.Name), v.Name}
+					}
 					continue
 				}
 				gv.Secure = gv.Secure || v.Secure
@@ -698,6 +699,10 @@ func (t *Task) RenderTemplateAndInit(globalVariables map[string]Variable) error 
 	}
 
 	if err := t.child.renderTemplate(fm); err != nil {
+		var missing *MissingSharedVariableError
+		if errors.As(err, &missing) {
+			return missing
+		}
 		if fieldErr, ok := err.(*sharedFieldError); ok {
 			return fieldErr
 		}

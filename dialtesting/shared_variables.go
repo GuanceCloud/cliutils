@@ -90,25 +90,37 @@ func (t *Task) sharedFieldError(field, raw, reason string) error {
 // bindingField inspects the original config only on error. Multi-step HTTP
 // stores each child request as an encoded JSON string.
 func (t *Task) bindingField(name string) string {
-	var root map[string]any
-	if json.Unmarshal([]byte(t.GetTaskJSONString()), &root) == nil {
-		pattern := regexp.MustCompile(`(?s)\{\{[^{}]*\b` + regexp.QuoteMeta(name) + `\b[^{}]*\}\}`)
-		if field := findBinding(root, "", pattern); field != "" {
-			return strings.TrimPrefix(field, ".")
+	pattern := regexp.MustCompile(`(?s)\{\{[^{}]*\b` + regexp.QuoteMeta(name) + `\b[^{}]*\}\}`)
+	if multi, ok := t.child.(*MultiTask); ok {
+		for i, step := range multi.Steps {
+			if step == nil || step.Type != stepTypeHTTP {
+				continue
+			}
+			raw, err := (&HTTPTask{}).getRawTask(step.TaskString)
+			if err != nil {
+				continue
+			}
+			if field := findRequestBinding(raw, fmt.Sprintf("steps[%d].task", i), pattern); field != "" {
+				return field
+			}
 		}
+	} else if field := findRequestBinding(t.getRawTask(), "", pattern); field != "" {
+		return strings.TrimPrefix(field, ".")
 	}
 	return "config_vars"
+}
+
+func findRequestBinding(raw, path string, pattern *regexp.Regexp) string {
+	var root map[string]any
+	if json.Unmarshal([]byte(raw), &root) != nil {
+		return ""
+	}
+	return findBinding(root, path, pattern)
 }
 
 func findBinding(value any, path string, pattern *regexp.Regexp) string {
 	switch v := value.(type) {
 	case string:
-		if strings.HasSuffix(path, ".task") {
-			var step map[string]any
-			if json.Unmarshal([]byte(v), &step) == nil {
-				return findBinding(step, path, pattern)
-			}
-		}
 		if pattern.MatchString(v) {
 			return path
 		}

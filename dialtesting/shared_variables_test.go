@@ -89,6 +89,40 @@ func TestSharedRequestHeaderNames(t *testing.T) {
 	}
 }
 
+func TestSharedVariableInTaskName(t *testing.T) {
+	const binding = `"name":"ping {{HEADER}}","config_vars":[{"name":"HEADER","type":"global","id":"h","secure":true}]`
+	for _, tc := range []struct{ class, body, wantField string }{
+		{ClassTCP, `"host":"example.test","port":"33","success_when":[{}]`, ""},
+		{ClassTCP, `"host":"{{HEADER}}","port":"33","success_when":[{}]`, "host"},
+		{ClassDNS, `"domain":"example.test","dns_server":"127.0.0.1","record_types":["A"],"success_when":[{"response_time":"1s"}]`, ""},
+	} {
+		child, err := CreateTaskChild(tc.class)
+		require.NoError(t, err)
+		task, err := NewTask("{"+binding+","+tc.body+"}", child)
+		require.NoError(t, err)
+		err = task.RenderTemplateAndInit(nil)
+		if tc.wantField == "" {
+			require.NoError(t, err)
+			continue
+		}
+		var missing *MissingSharedVariableError
+		require.ErrorAs(t, err, &missing)
+		require.Equal(t, tc.wantField, missing.Field)
+	}
+	for _, url := range []string{"http://example.test", "http://{{HEADER}}"} {
+		child := &MultiTask{Task: &Task{ConfigVars: []*ConfigVar{{Name: "HEADER", Type: "global", ID: "h"}}},
+			Steps: []*MultiStep{{Type: stepTypeHTTP, Name: "{{HEADER}}", TaskString: resultJSON(map[string]string{"url": url, "name": "{{HEADER}}"})}}}
+		task, err := NewTask("", child)
+		require.NoError(t, err)
+		err = task.RenderTemplateAndInit(nil)
+		if url == "http://example.test" {
+			require.NoError(t, err)
+		} else {
+			require.EqualError(t, err, "MULTI: steps[0].task.url: missing shared variable HEADER")
+		}
+	}
+}
+
 func TestSharedRequestValues(t *testing.T) {
 	var calls atomic.Int32
 	var observed []string

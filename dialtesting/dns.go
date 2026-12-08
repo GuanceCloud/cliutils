@@ -337,7 +337,16 @@ func (t *DNSTask) getVariableValue(Variable) (string, error) {
 
 func (t *DNSTask) renderTemplate(fm template.FuncMap) error {
 	if t.rawConfig == "" {
-		t.rawConfig = t.GetTaskJSONString()
+		var config DNSTask
+		if err := t.NewRawTask(&config); err != nil {
+			return err
+		}
+		config.Task = nil // Only protocol options are rendered.
+		data, err := json.Marshal(&config)
+		if err != nil {
+			return err
+		}
+		t.rawConfig = string(data)
 	}
 	var obj any
 	if err := json.Unmarshal([]byte(t.rawConfig), &obj); err != nil {
