@@ -402,6 +402,22 @@ func (t *TCPTask) runWithNetwork(ctx context.Context,
 			ips, err = lookupIP(t.Host)
 		}
 		t.reqDNSCost = time.Since(start)
+		if (err != nil || len(ips) == 0) && t.hasSecureSharedValue() {
+			// Resolver errors can contain both the rendered host and the DNS server.
+			var dns *net.DNSError
+			errors.As(err, &dns)
+			switch {
+			case errors.Is(err, context.DeadlineExceeded) || (dns != nil && dns.Timeout()):
+				t.reqError = "DNS lookup timed out"
+			case err == nil || (dns != nil && dns.IsNotFound):
+				t.reqError = "DNS found no address for this host"
+			case dns != nil && dns.IsTemporary:
+				t.reqError = "temporary DNS lookup failure, retry later"
+			default:
+				t.reqError = "DNS lookup failed"
+			}
+			return nil
+		}
 		if err != nil {
 			t.reqError = fmt.Sprintf("DNS lookup failed: %s", err)
 			return nil
@@ -556,6 +572,9 @@ func (t *TCPTask) renderTemplate(fm template.FuncMap) error {
 	if text, err := t.GetParsedString(task.Host, fm); err != nil {
 		return fmt.Errorf("render host failed: %w", err)
 	} else {
+		if err := t.validateSharedHost(task.Host, text); err != nil {
+			return err
+		}
 		t.Host = text
 	}
 
@@ -563,6 +582,9 @@ func (t *TCPTask) renderTemplate(fm template.FuncMap) error {
 	if text, err := t.GetParsedString(task.Port, fm); err != nil {
 		return fmt.Errorf("render port failed: %w", err)
 	} else {
+		if err := t.validateSharedPort(task.Port, text); err != nil {
+			return err
+		}
 		t.Port = text
 	}
 

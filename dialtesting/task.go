@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"text/template"
@@ -106,7 +107,7 @@ func getHostName(host string) (string, error) {
 	return reqURL.Hostname(), nil
 }
 
-var nameRe = regexp.MustCompile(`[a-zA-Z_][a-zA-Z0-9_]*$`)
+var nameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 func isValidVariableName(name string) bool {
 	return nameRe.MatchString(name)
@@ -271,7 +272,7 @@ func NewTask(taskString string, task TaskChild) (ITask, error) {
 			if _, dns := task.(*DNSTask); dns {
 				return nil, errors.New("invalid DNS task JSON")
 			}
-			return nil, fmt.Errorf("json.Unmarshal failed: %w, task json: %s", err, taskString)
+			return nil, fmt.Errorf("invalid task JSON: %w", err)
 		}
 	} else {
 		bytes, _ := json.Marshal(task)
@@ -304,7 +305,7 @@ func (t *Task) NewRawTask(child TaskChild) error {
 	}
 
 	if err := json.Unmarshal([]byte(t.taskJSONString), &child); err != nil {
-		return fmt.Errorf("json.Unmarshal failed: %w, task json: %s", err, t.taskJSONString)
+		return fmt.Errorf("invalid task JSON: %w", err)
 	}
 
 	return nil
@@ -422,8 +423,13 @@ func (t *Task) GetResults() (tags map[string]string, fields map[string]interface
 			Secure: v.Secure,
 		}
 
-		if !v.Secure {
-			variable.Value = v.Value
+		value := v.Value
+		if gv, ok := t.globalVars[v.ID]; v.Type == TypeVariableGlobal && v.ID != "" {
+			variable.Secure = !ok || variable.Secure || gv.Secure
+			value = gv.Value
+		}
+		if !variable.Secure {
+			variable.Value = value
 		}
 
 		vars = append(vars, variable)
@@ -436,6 +442,14 @@ func (t *Task) GetResults() (tags map[string]string, fields map[string]interface
 	// task
 	fields["task"] = t.getRawTask()
 
+	if t.hasSecureSharedValue() {
+		t.protectSharedResult(tags, fields)
+	}
+	if multi, ok := t.child.(*MultiTask); ok && multi.lastHTTPStep >= 0 && len(t.globalVars) > 0 {
+		if reason, ok := fields["fail_reason"].(string); ok && isDestinationFailure(reason) {
+			fields["fail_reason"] = fmt.Sprintf("step %d: %s", multi.lastHTTPStep+1, reason)
+		}
+	}
 	return tags, fields
 }
 
@@ -460,13 +474,29 @@ func (t *Task) AccessKey() string {
 }
 
 func (t *Task) CheckTask() error {
-	for _, v := range t.ConfigVars {
+	// Validate drafts here, leaving existing scheduled tasks' rendering order intact.
+	bindings := make(map[string]string)
+	for _, v := range slices.Concat(t.ConfigVars, t.CustomVars) {
+		if v == nil {
+			return errors.New("invalid null variable")
+		}
 		if !isValidVariableName(v.Name) {
 			return fmt.Errorf("invalid variable name %s", v.Name)
 		}
+		id := ""
+		if v.Type == TypeVariableGlobal {
+			id = v.ID
+		}
+		if previous, exists := bindings[v.Name]; exists && previous != id {
+			return fmt.Errorf("%s: config_vars: duplicate variable %s", t.Class(), v.Name)
+		}
+		bindings[v.Name] = id
 	}
 
 	for _, v := range t.ExtractedVars {
+		if v == nil {
+			return errors.New("invalid null variable")
+		}
 		if !isValidVariableName(v.Name) {
 			return fmt.Errorf("invalid variable name %s", v.Name)
 		}
@@ -509,9 +539,9 @@ func (t *Task) Check() error {
 
 func (t *Task) Run() error {
 	t.Clear()
-	if t.fm != nil {
+	if t.fm != nil && len(t.globalVars) == 0 {
 		if err := t.child.renderTemplate(t.fm); err != nil {
-			return fmt.Errorf("render template failed: %w", err)
+			return fmt.Errorf("render template failed: %w", t.safeSharedError(err))
 		}
 	}
 	// before run
@@ -522,7 +552,7 @@ func (t *Task) Run() error {
 		}
 	}
 
-	return t.child.run()
+	return t.safeSharedError(t.child.run())
 }
 
 func (t *Task) SetBeforeRun(beforeRun func(*Task) error) {
@@ -586,7 +616,7 @@ func (t *Task) GetTaskJSONString() string {
 func (t *Task) GetGlobalVars() []string {
 	vars := []string{}
 	for _, v := range t.ConfigVars {
-		if v.Type == TypeVariableGlobal {
+		if v != nil && v.Type == TypeVariableGlobal && v.ID != "" {
 			vars = append(vars, v.ID)
 		}
 	}
@@ -628,46 +658,58 @@ func getDefaultFunc() template.FuncMap {
 
 // RenderTemplateAndInit render template and init task.
 func (t *Task) RenderTemplateAndInit(globalVariables map[string]Variable) error {
-	if globalVariables == nil {
-		globalVariables = make(map[string]Variable)
-	}
-
-	t.globalVars = globalVariables
-
+	// Each run owns its values. Steps and retries share this snapshot, while the
+	// saved binding retains its UUID and never acquires a decrypted value.
+	t.globalVars = make(map[string]Variable)
 	fm := getDefaultFunc()
-
-	allVars := append(t.ConfigVars, t.ExtractedVars...) // nolint:gocritic
-	allVars = append(allVars, t.CustomVars...)
-
-	for _, v := range allVars {
-		value := v.Value
-		if v.Type == TypeVariableGlobal && v.ID != "" { // global variables
-			if gv, ok := globalVariables[v.ID]; ok {
-				value = gv.Value
-				v.Secure = gv.Secure
+	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.ExtractedVars, t.CustomVars} {
+		for _, v := range vars {
+			if v == nil || !isValidVariableName(v.Name) {
+				return errors.New("invalid variable name")
 			}
+			value := v.Value
+			if v.Type == TypeVariableGlobal && v.ID != "" {
+				gv, ok := globalVariables[v.ID]
+				if !ok {
+					if _, multi := t.child.(*MultiTask); multi {
+						// Steps render later. Keep draft validation before the first request.
+						if field := t.bindingField(v.Name); field != "config_vars" {
+							return &MissingSharedVariableError{t.Class(), field, v.Name}
+						}
+					}
+					fm[v.Name] = func() (string, error) {
+						return "", &MissingSharedVariableError{t.Class(), t.bindingField(v.Name), v.Name}
+					}
+					continue
+				}
+				gv.Secure = gv.Secure || v.Secure
+				t.globalVars[v.ID] = gv
+				value = gv.Value
+			}
+			fm[v.Name] = func() string { return value }
 		}
-
-		fm[v.Name] = func() string {
-			return value
-		}
-
-		v.Value = value
 	}
 
 	t.fm = fm
 
 	// multi task does not need to render template
 	// render template only for its child task
-	if t.Class() == ClassMulti {
-		return nil
+	if multi, ok := t.child.(*MultiTask); ok {
+		return multi.checkVariableNames()
 	}
 
 	if err := t.child.renderTemplate(fm); err != nil {
-		return fmt.Errorf("render template error: %w", err)
+		var missing *MissingSharedVariableError
+		if errors.As(err, &missing) {
+			return missing
+		}
+		if fieldErr, ok := err.(*sharedFieldError); ok {
+			return fieldErr
+		}
+		return fmt.Errorf("render template error: %w", t.safeSharedError(err))
 	}
 
-	return t.init()
+	return t.safeSharedError(t.init())
 }
 
 func (t *Task) AddExtractedVar(v *ConfigVar) {
@@ -690,10 +732,17 @@ func (t *Task) GetVariableValue(variable Variable) (string, error) {
 }
 
 func (t *Task) CheckResult() ([]string, bool) {
-	return t.child.checkResult()
+	reasons, ok := t.child.checkResult()
+	if len(reasons) > 0 && t.hasSecureSharedValue() {
+		return []string{"dialtesting request failed"}, ok
+	}
+	return reasons, ok
 }
 
 func (t *Task) GetPostScriptVars() Vars {
+	if t.hasSecureSharedValue() {
+		return nil
+	}
 	if ct, ok := t.child.(*HTTPTask); ok {
 		if ct.postScriptResult != nil {
 			return ct.postScriptResult.Vars

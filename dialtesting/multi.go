@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"text/template"
 	"time"
 )
@@ -62,11 +63,16 @@ type MultiTask struct {
 func (t *MultiTask) clear() {
 	t.duration = 0
 	t.extractedVars = nil
+	t.postScriptResult = nil
 	t.lastStep = -1
 	t.lastHTTPStep = -1
 
 	for _, step := range t.Steps {
 		step.result = nil
+		step.postScriptResult = nil
+		for i := range step.ExtractedVars {
+			step.ExtractedVars[i].Value = ""
+		}
 	}
 }
 
@@ -109,6 +115,10 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 	}
 
 	steps := []map[string]interface{}{}
+	var scrub *strings.Replacer
+	if t.hasSecureSharedValue() {
+		scrub = t.sharedRedactor()
+	}
 
 	for _, s := range t.Steps {
 		// extraced vars
@@ -122,6 +132,9 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 
 			if !v.Secure {
 				ev.Value = v.Value
+				if scrub != nil {
+					ev.Value = scrub.Replace(ev.Value)
+				}
 			}
 
 			extractedVars = append(extractedVars, ev)
@@ -133,6 +146,15 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 			}
 		}
 		result["extracted_vars"] = extractedVars
+		if scrub != nil {
+			if reason, failed := result["fail_reason"].(string); failed {
+				result["fail_reason"] = safeSharedFailure(reason)
+			}
+			// Skipped steps and initialization failures never call GetResults.
+			if _, executed := result["config_vars"]; !executed {
+				sanitizeSharedConfig(result, scrub)
+			}
+		}
 		steps = append(steps, result)
 	}
 
@@ -149,7 +171,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 	maxCount := 1
 	interval := time.Millisecond
 
-	result := map[string]interface{}{}
+	var result map[string]any
 	if step == nil {
 		return nil, errors.New("step should not be nil")
 	}
@@ -162,6 +184,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 	}
 
 	for runCount < maxCount {
+		result = map[string]any{}
 		httpTask := &HTTPTask{}
 		task, err = NewTask(step.TaskString, httpTask)
 		if err != nil {
@@ -181,7 +204,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		}
 		// inject custom vars
 		task.SetCustomVars(t.ConfigVars)
-		err = task.RenderTemplateAndInit(nil)
+		err = task.RenderTemplateAndInit(t.globalVars)
 		if err != nil {
 			err = fmt.Errorf("init http step task failed: %w", err)
 		} else {
@@ -198,7 +221,9 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 			}
 		}
 
-		if httpTask.postScriptResult != nil { // set extracted vars
+		// Only the final attempt contributes values to downstream steps.
+		done := err == nil && result["status"] == "OK" || runCount+1 == maxCount
+		if done && httpTask.postScriptResult != nil {
 			step.postScriptResult = httpTask.postScriptResult
 			for i, v := range step.ExtractedVars {
 				value, ok := httpTask.postScriptResult.Vars[v.Field]
@@ -222,14 +247,12 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		}
 		task.Stop()
 
-		if err == nil && result["status"] == "OK" {
+		if done {
 			break
 		}
 
 		runCount++
-		if runCount < maxCount {
-			time.Sleep(interval)
-		}
+		time.Sleep(interval)
 	}
 
 	if err == nil {
@@ -284,7 +307,9 @@ func (t *MultiTask) run() error {
 					step.result[k] = v
 				}
 				if err != nil {
-					step.result["fail_reason"] = fmt.Sprintf("run task failed: %s", err.Error())
+					if reason, _ := result["fail_reason"].(string); !isDestinationFailure(reason) || len(t.globalVars) == 0 {
+						step.result["fail_reason"] = fmt.Sprintf("run task failed: %s", err.Error())
+					}
 					if !step.AllowFailure {
 						isLastStepFailed = true
 					}
@@ -312,8 +337,31 @@ func (t *MultiTask) run() error {
 	return nil
 }
 
+func (t *MultiTask) checkVariableNames() error {
+	shared := make(map[string]bool)
+	for _, v := range t.ConfigVars {
+		if v != nil && v.Type == TypeVariableGlobal && v.ID != "" {
+			shared[v.Name] = true
+		}
+	}
+	for i, step := range t.Steps {
+		if step == nil {
+			return fmt.Errorf("invalid null step %d", i+1)
+		}
+		for _, v := range step.ExtractedVars {
+			if shared[v.Name] {
+				return fmt.Errorf("step %d: duplicate variable %s", i+1, v.Name)
+			}
+		}
+	}
+	return nil
+}
+
 func (t *MultiTask) check() error {
-	for _, step := range t.Steps {
+	if err := t.checkVariableNames(); err != nil {
+		return err
+	}
+	for i, step := range t.Steps {
 		if step.Retry != nil {
 			if step.Retry.Retry < 0 || step.Retry.Retry > 5 {
 				return errors.New("retry should be in 0 ~ 5")
@@ -339,8 +387,10 @@ func (t *MultiTask) check() error {
 				return fmt.Errorf("new task failed: %w", err)
 			}
 
+			// Validate with the same parent bindings used by runHTTPStep.
+			task.SetCustomVars(t.ConfigVars)
 			if err := task.CheckTask(); err != nil {
-				return fmt.Errorf("check task failed: %w", err)
+				return fmt.Errorf("step %d: check task failed: %w", i+1, err)
 			}
 
 			for _, v := range step.ExtractedVars {
