@@ -50,6 +50,7 @@ type dnsQueryResult struct {
 }
 
 type dnsRunResult struct {
+	Port                                      string
 	BootstrapSource                           string
 	Queries                                   []dnsQueryResult
 	Cost, Bootstrap, Handshake, QueryCost     time.Duration
@@ -348,7 +349,7 @@ func (t *DNSTask) getResults() (map[string]string, map[string]any) {
 	if t.SuccessWhenLogic == "or" {
 		ok = t.result.Error == "" && anyPassed
 	}
-	tags := map[string]string{"name": t.Name, "domain": t.Domain, "dns_server": t.host, "dest_host": t.host, "dest_port": t.Port, "proto": "dns", "dns_protocol": t.Protocol, "status": "FAIL"}
+	tags := map[string]string{"name": t.Name, "domain": t.Domain, "dns_server": t.host, "dest_host": t.endpointHost(), "dest_port": t.endpointPort(), "proto": "dns", "dns_protocol": t.Protocol, "status": "FAIL"}
 	if t.result.IP != "" {
 		tags["dest_ip"] = t.result.IP
 	}

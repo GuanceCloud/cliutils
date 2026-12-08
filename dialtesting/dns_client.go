@@ -143,7 +143,7 @@ func (c *dnsClient) streamConn(ctx context.Context) (net.Conn, error) {
 	if c.conn != nil {
 		return c.conn, nil
 	}
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(c.task.result.IP, c.task.Port))
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(c.task.result.IP, c.task.endpointPort()))
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +236,7 @@ func (c *dnsClient) exchange(ctx context.Context, p []byte, transport string) ([
 		}
 		return b, nil
 	case "udp":
-		conn, err := (&net.Dialer{}).DialContext(ctx, "udp", net.JoinHostPort(c.task.result.IP, c.task.Port))
+		conn, err := (&net.Dialer{}).DialContext(ctx, "udp", net.JoinHostPort(c.task.result.IP, c.task.endpointPort()))
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +334,7 @@ func dnsRCode(code dnsmessage.RCode) string {
 }
 
 func (t *DNSTask) exchangeDNS(ctx context.Context, c *dnsClient, typ string) (q dnsQueryResult, err error) {
-	q = dnsQueryResult{Type: typ, Server: t.host, Port: t.Port, Status: "FAIL", Records: []dnsRecord{}}
+	q = dnsQueryResult{Type: typ, Server: t.endpointHost(), Port: t.endpointPort(), Status: "FAIL", Records: []dnsRecord{}}
 	t.result.QueryStarted = true
 	start := time.Now()
 	defer func() {
