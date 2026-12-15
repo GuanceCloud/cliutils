@@ -6,9 +6,11 @@
 package dialtesting
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"text/template"
 	"time"
@@ -58,6 +60,62 @@ type MultiTask struct {
 	extractedVars    []MultiExtractedVar
 	lastStep         int
 	lastHTTPStep     int
+	runtimePolicy    *httpRuntimePolicy
+}
+
+func (t *MultiTask) ensureRuntimePolicy() *httpRuntimePolicy {
+	httpPolicyInitMu.Lock()
+	defer httpPolicyInitMu.Unlock()
+	if t.runtimePolicy == nil {
+		t.runtimePolicy = &httpRuntimePolicy{}
+	}
+	return t.runtimePolicy
+}
+
+func (t *MultiTask) loadRuntimePolicy() *httpRuntimePolicy {
+	httpPolicyInitMu.Lock()
+	p := t.runtimePolicy
+	httpPolicyInitMu.Unlock()
+	return p
+}
+
+// SetResolvedIPValidator installs a runtime callback propagated to every HTTP
+// step and retry executed by this MultiTask.
+func (t *MultiTask) SetResolvedIPValidator(validator func(context.Context, net.IP) error) {
+	p := t.ensureRuntimePolicy()
+	p.mu.Lock()
+	p.resolvedIPValidator = validator
+	p.mu.Unlock()
+}
+
+// SetDisableRedirect forces every HTTP step executed by this MultiTask to stop
+// at the first 3xx response at runtime.
+func (t *MultiTask) SetDisableRedirect(disabled bool) {
+	p := t.ensureRuntimePolicy()
+	p.mu.Lock()
+	p.disableRedirect = disabled
+	p.mu.Unlock()
+}
+
+func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask) {
+	if httpTask == nil {
+		return
+	}
+	p := t.loadRuntimePolicy()
+	if p == nil {
+		return
+	}
+	p.mu.RLock()
+	validator := p.resolvedIPValidator
+	disableRedirect := p.disableRedirect
+	p.mu.RUnlock()
+
+	if validator != nil {
+		httpTask.SetResolvedIPValidator(validator)
+	}
+	if disableRedirect {
+		httpTask.SetDisableRedirect(true)
+	}
 }
 
 func (t *MultiTask) clear() {
@@ -194,6 +252,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		if t.beforeRun != nil {
 			task.SetBeforeRun(t.beforeRun)
 		}
+		t.applyRuntimePolicyToStep(httpTask)
 		task.SetOption(t.GetOption())
 		for _, v := range t.extractedVars {
 			task.AddExtractedVar(&ConfigVar{
@@ -463,6 +522,7 @@ func (t *MultiTask) initTask() {
 	if t.Task == nil {
 		t.Task = &Task{}
 	}
+	t.ensureRuntimePolicy()
 }
 
 func (t *MultiTask) setReqError(err string) {

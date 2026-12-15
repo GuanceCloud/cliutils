@@ -398,6 +398,11 @@ func TestHTTPRedirectCookieLifecycleRules(t *testing.T) {
 
 func TestHTTPRedirectSecurityPolicies(t *testing.T) {
 	t.Run("block redirect to denied IP with zero requests and sanitized error", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "")
+		t.Setenv("HTTPS_PROXY", "")
+		t.Setenv("http_proxy", "")
+		t.Setenv("https_proxy", "")
+
 		var internalHits atomic.Int32
 		internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			internalHits.Add(1)
@@ -697,10 +702,245 @@ func mustGenerateSelfSignedCert(t *testing.T) tls.Certificate {
 }
 
 func TestHTTPOptRequestUnmarshalNullPreservesOtherFields(t *testing.T) {
-	var opt HTTPOptRequest
-	err := json.Unmarshal([]byte(`{"follow_redirect":true,"cookies":"a=1"}`), &opt)
+	opt := HTTPOptRequest{
+		FollowRedirect: true,
+		Headers:        map[string]string{"X-Keep": "1"},
+		Auth:           &HTTPOptAuth{Username: "u", Password: "p"},
+	}
+	err := json.Unmarshal([]byte(`{"cookies":"a=1"}`), &opt)
 	require.NoError(t, err)
 	assert.True(t, opt.FollowRedirect)
 	assert.False(t, opt.PersistCookies)
 	assert.Equal(t, "a=1", opt.Cookies)
+	assert.Equal(t, map[string]string{"X-Keep": "1"}, opt.Headers)
+	require.NotNil(t, opt.Auth)
+	assert.Equal(t, "u", opt.Auth.Username)
+}
+
+func TestHTTPRedirectCodexHardeningCases(t *testing.T) {
+	t.Run("custom Host header seeds manual cookies on hop 1 and clears on cross-host redirect", func(t *testing.T) {
+		var hop1Cookie, hop2Cookie, hop2Host string
+		destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hop2Host = r.Host
+			hop2Cookie = r.Header.Get("Cookie")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer destSrv.Close()
+		destURL, err := url.Parse(destSrv.URL)
+		require.NoError(t, err)
+
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/start":
+				hop1Cookie = r.Header.Get("Cookie")
+				http.SetCookie(w, &http.Cookie{Name: "vhost_sid", Value: "secret", Path: "/"})
+				// Scheme-relative redirect to another host.
+				w.Header().Set("Location", "//localhost:"+destURL.Port()+"/landing")
+				w.WriteHeader(http.StatusFound)
+			}
+		}))
+		defer originSrv.Close()
+
+		task := newTestHTTPTask(t, originSrv.URL+"/start", http.MethodGet, &HTTPOptRequest{
+			FollowRedirect: true,
+			PersistCookies: true,
+			Headers:        map[string]string{"Host": "virtual.example.com"},
+			Cookies:        "manual=ok",
+		}, "200")
+		require.NoError(t, task.CheckTask())
+		require.NoError(t, task.Run())
+
+		tags, _ := task.GetResults()
+		assert.Equal(t, "OK", tags["status"])
+		assert.Contains(t, hop1Cookie, "manual=ok")
+		assert.Empty(t, hop2Cookie, "virtual-host cookies must not leak to another host")
+		assert.NotEqual(t, "virtual.example.com", hop2Host)
+	})
+
+	t.Run("cross-origin redirect strips Authorization and secure-variable custom headers", func(t *testing.T) {
+		var destAuth, destToken, destCustomSecret, destAccept string
+		destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			destAuth = r.Header.Get("Authorization")
+			destToken = r.Header.Get("X-Token")
+			destCustomSecret = r.Header.Get("X-My-Secret")
+			destAccept = r.Header.Get("Accept")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer destSrv.Close()
+		destURL, err := url.Parse(destSrv.URL)
+		require.NoError(t, err)
+
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://localhost:"+destURL.Port()+"/dest", http.StatusFound)
+		}))
+		defer originSrv.Close()
+
+		task := newTestHTTPTask(t, originSrv.URL+"/start", http.MethodGet, &HTTPOptRequest{
+			FollowRedirect: true,
+			PersistCookies: true,
+			Auth:           &HTTPOptAuth{Username: "u", Password: "p"},
+			Headers: map[string]string{
+				"X-Token":     "static-token",
+				"X-My-Secret": "Bearer top-secret-val",
+				"Accept":      "application/json",
+			},
+		}, "200")
+		task.ConfigVars = []*ConfigVar{{Name: "sec", Value: "top-secret-val", Secure: true}}
+		require.NoError(t, task.CheckTask())
+		require.NoError(t, task.Run())
+
+		tags, _ := task.GetResults()
+		assert.Equal(t, "OK", tags["status"])
+		assert.Empty(t, destAuth)
+		assert.Empty(t, destToken)
+		assert.Empty(t, destCustomSecret)
+		assert.Equal(t, "application/json", destAccept)
+	})
+
+	t.Run("h2c http/2-only rejects redirect to HTTPS", func(t *testing.T) {
+		task := newTestHTTPTask(t, "http://example.com/start", http.MethodGet, &HTTPOptRequest{
+			FollowRedirect: true,
+			PersistCookies: true,
+		}, "200")
+		task.AdvanceOptions.Protocol = ProtocolHTTP2Only
+		require.NoError(t, task.CheckTask())
+
+		checkRedirect := task.buildCheckRedirect()
+		nextReq, err := http.NewRequest(http.MethodGet, "https://example.com/secure", nil)
+		require.NoError(t, err)
+		prevReq, err := http.NewRequest(http.MethodGet, "http://example.com/start", nil)
+		require.NoError(t, err)
+
+		err = checkRedirect(nextReq, []*http.Request{prevReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot redirect to HTTPS")
+	})
+
+	t.Run("rejects malformed manual cookie header when persist_cookies is enabled", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		task := newTestHTTPTask(t, srv.URL+"/start", http.MethodGet, &HTTPOptRequest{
+			FollowRedirect: true,
+			PersistCookies: true,
+			Cookies:        "not-a-valid-cookie-without-equals",
+		}, "200")
+		require.NoError(t, task.CheckTask())
+		require.NoError(t, task.Run())
+
+		tags, fields := task.GetResults()
+		assert.Equal(t, "FAIL", tags["status"])
+		assert.Contains(t, fields["fail_reason"], "invalid manual cookie header")
+	})
+
+	t.Run("sanitizes malformed redirect Location header with sensitive query", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "http://example.com/%zz?token=leakme123")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+
+		task := newTestHTTPTask(t, srv.URL+"/start", http.MethodGet, &HTTPOptRequest{
+			FollowRedirect: true,
+			PersistCookies: true,
+		}, "200")
+		require.NoError(t, task.CheckTask())
+		require.NoError(t, task.Run())
+
+		tags, fields := task.GetResults()
+		assert.Equal(t, "FAIL", tags["status"])
+		assert.Equal(t, "invalid redirect Location header", fields["fail_reason"])
+		assert.NotContains(t, fields["fail_reason"], "leakme123")
+		assert.NotContains(t, fields["message"], "leakme123")
+	})
+
+	t.Run("redacts DNS resolver details on redirect lookup failure", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", "")
+		t.Setenv("HTTPS_PROXY", "")
+		t.Setenv("http_proxy", "")
+		t.Setenv("https_proxy", "")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://missing.invalid/next", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		task := newTestHTTPTask(t, srv.URL+"/start", http.MethodGet, &HTTPOptRequest{
+			FollowRedirect: true,
+			PersistCookies: true,
+		}, "200")
+		require.NoError(t, task.CheckTask())
+		task.SetResolvedIPValidator(func(ctx context.Context, ip net.IP) error { return nil })
+		task.setLookupIPAddrFn(func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return nil, &net.DNSError{
+				Err:        "no such host",
+				Name:       host,
+				Server:     "10.0.0.53:53",
+				IsNotFound: true,
+			}
+		})
+
+		require.NoError(t, task.Run())
+		tags, fields := task.GetResults()
+		assert.Equal(t, "FAIL", tags["status"])
+		assert.Equal(t, "DNS found no address for this host", fields["fail_reason"])
+		assert.NotContains(t, fields["fail_reason"], "10.0.0.53")
+	})
+
+	t.Run("MultiTask propagates SetDisableRedirect and SetResolvedIPValidator to HTTP steps", func(t *testing.T) {
+		var hop2Hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/step1" {
+				http.Redirect(w, r, "/step2", http.StatusFound)
+				return
+			}
+			hop2Hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		stepTaskJSON := fmt.Sprintf(`{
+			"external_id": "step_1",
+			"name": "step1",
+			"url": "%s/step1",
+			"method": "GET",
+			"advance_options": {
+				"request_options": {"follow_redirect": true}
+			},
+			"success_when": [{"status_code": [{"is": "200"}]}]
+		}`, srv.URL)
+
+		multi := &MultiTask{
+			Task: &Task{
+				ExternalID: cliutils.XID("dtst_"),
+				Name:       "multi-policy",
+				Frequency:  "1m",
+			},
+			Steps: []*MultiStep{
+				{Type: "http", Name: "s1", TaskString: stepTaskJSON},
+			},
+		}
+		_, err := NewTask("", multi)
+		require.NoError(t, err)
+		require.NoError(t, multi.CheckTask())
+
+		// Disable redirect on MultiTask must prevent HTTP step from following 302.
+		multi.SetDisableRedirect(true)
+		require.NoError(t, multi.Run())
+		assert.Equal(t, int32(0), hop2Hits.Load())
+
+		// Resolved IP validator on MultiTask must block step connection.
+		multi.SetDisableRedirect(false)
+		deniedMsg := "blocked multi ip"
+		multi.SetResolvedIPValidator(func(ctx context.Context, ip net.IP) error {
+			return errors.New(deniedMsg)
+		})
+		require.NoError(t, multi.Run())
+		tags, fields := multi.GetResults()
+		assert.Equal(t, "FAIL", tags["status"])
+		assert.Contains(t, fields["fail_reason"], deniedMsg)
+		assert.Equal(t, int32(0), hop2Hits.Load())
+	})
 }

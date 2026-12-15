@@ -47,6 +47,7 @@ const (
 	DefaultHTTPTimeout    = 60 * time.Second
 	HTTP3HandshakeTimeout = 5 * time.Second
 	maxHTTPRedirects      = 10
+	dualStackFallbackWait = 300 * time.Millisecond
 
 	ProtocolAuto      = "auto"
 	ProtocolHTTP11    = "http/1.1"
@@ -54,6 +55,8 @@ const (
 	ProtocolHTTP2Only = "http/2-only"
 	ProtocolHTTP3     = "http/3"
 )
+
+var httpPolicyInitMu sync.Mutex
 
 // ErrHTTPProxyRedirectNotAllowed is returned when a redirect would route through
 // a proxy while resolved-IP restrictions are enforced on the task.
@@ -125,13 +128,23 @@ type httpRuntimePolicy struct {
 	resolvedIPValidator func(context.Context, net.IP) error
 	disableRedirect     bool
 	lookupIPAddrFn      func(context.Context, string) ([]net.IPAddr, error)
+	activeRunCtx        context.Context
 }
 
 func (t *HTTPTask) ensureRuntimePolicy() *httpRuntimePolicy {
+	httpPolicyInitMu.Lock()
+	defer httpPolicyInitMu.Unlock()
 	if t.runtimePolicy == nil {
 		t.runtimePolicy = &httpRuntimePolicy{}
 	}
 	return t.runtimePolicy
+}
+
+func (t *HTTPTask) loadRuntimePolicy() *httpRuntimePolicy {
+	httpPolicyInitMu.Lock()
+	p := t.runtimePolicy
+	httpPolicyInitMu.Unlock()
+	return p
 }
 
 // SetResolvedIPValidator installs a runtime callback that validates every
@@ -149,12 +162,13 @@ func (t *HTTPTask) SetResolvedIPValidator(validator func(context.Context, net.IP
 }
 
 func (t *HTTPTask) getResolvedIPValidator() func(context.Context, net.IP) error {
-	if t.runtimePolicy == nil {
+	p := t.loadRuntimePolicy()
+	if p == nil {
 		return nil
 	}
-	t.runtimePolicy.mu.RLock()
-	defer t.runtimePolicy.mu.RUnlock()
-	return t.runtimePolicy.resolvedIPValidator
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.resolvedIPValidator
 }
 
 // SetDisableRedirect forces the task to stop at the first 3xx response at
@@ -167,12 +181,13 @@ func (t *HTTPTask) SetDisableRedirect(disabled bool) {
 }
 
 func (t *HTTPTask) isRedirectDisabled() bool {
-	if t.runtimePolicy == nil {
+	p := t.loadRuntimePolicy()
+	if p == nil {
 		return false
 	}
-	t.runtimePolicy.mu.RLock()
-	defer t.runtimePolicy.mu.RUnlock()
-	return t.runtimePolicy.disableRedirect
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.disableRedirect
 }
 
 func (t *HTTPTask) setLookupIPAddrFn(fn func(context.Context, string) ([]net.IPAddr, error)) {
@@ -183,15 +198,58 @@ func (t *HTTPTask) setLookupIPAddrFn(fn func(context.Context, string) ([]net.IPA
 }
 
 func (t *HTTPTask) lookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
-	if t.runtimePolicy != nil {
-		t.runtimePolicy.mu.RLock()
-		fn := t.runtimePolicy.lookupIPAddrFn
-		t.runtimePolicy.mu.RUnlock()
+	if p := t.loadRuntimePolicy(); p != nil {
+		p.mu.RLock()
+		fn := p.lookupIPAddrFn
+		p.mu.RUnlock()
 		if fn != nil {
 			return fn(ctx, host)
 		}
 	}
 	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+func (t *HTTPTask) setActiveRunContext(ctx context.Context) {
+	p := t.ensureRuntimePolicy()
+	p.mu.Lock()
+	p.activeRunCtx = ctx
+	p.mu.Unlock()
+}
+
+func (t *HTTPTask) getActiveRunContext() context.Context {
+	p := t.loadRuntimePolicy()
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.activeRunCtx
+}
+
+// withRunContext binds dial/resolution/validation contexts to both the transport
+// context and the active run deadline/cancellation, even when net/http detaches
+// dial contexts from request cancellation.
+func (t *HTTPTask) withRunContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	runCtx := t.getActiveRunContext()
+	if runCtx == nil {
+		if t.httpTimeout > 0 {
+			return context.WithTimeout(ctx, t.httpTimeout)
+		}
+		return ctx, func() {}
+	}
+
+	var derived context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := runCtx.Deadline(); ok {
+		derived, cancel = context.WithDeadline(ctx, deadline)
+	} else {
+		derived, cancel = context.WithCancel(ctx)
+	}
+	stopAfter := context.AfterFunc(runCtx, cancel)
+	return derived, func() {
+		stopAfter()
+		cancel()
+	}
 }
 
 func (t *HTTPTask) clear() {
@@ -370,7 +428,7 @@ func (r *HTTPOptRequest) UnmarshalJSON(data []byte) error {
 		return errors.New("persist_cookies must be a boolean")
 	}
 	type alias HTTPOptRequest
-	var aux alias
+	aux := alias(*r)
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
@@ -451,6 +509,9 @@ func (t *HTTPTask) run() error {
 		tlsHandshake time.Time
 		body      io.Reader
 		runClient *http.Client
+		runCtx    context.Context
+		cancelRun context.CancelFunc
+		timeout   time.Duration
 	)
 
 	trace := &httptrace.ClientTrace{
@@ -504,7 +565,16 @@ func (t *HTTPTask) run() error {
 		goto result
 	}
 
-	t.req = t.req.WithContext(httptrace.WithClientTrace(t.req.Context(), trace))
+	timeout = t.httpTimeout
+	if timeout <= 0 {
+		timeout = DefaultHTTPTimeout
+	}
+	runCtx, cancelRun = context.WithTimeout(context.Background(), timeout)
+	defer cancelRun()
+	t.setActiveRunContext(runCtx)
+	defer t.setActiveRunContext(nil)
+
+	t.req = t.req.WithContext(httptrace.WithClientTrace(runCtx, trace))
 
 	if t.protocol != ProtocolHTTP2Only && t.protocol != ProtocolHTTP3 {
 		t.req.Header.Add("Connection", "close")
@@ -977,6 +1047,7 @@ func (t *HTTPTask) shouldPersistCookies() bool {
 }
 
 func (t *HTTPTask) buildCheckRedirect() func(req *http.Request, via []*http.Request) error {
+	secureVals := t.secureHeaderValues()
 	return func(req *http.Request, via []*http.Request) error {
 		if t.isRedirectDisabled() || !t.isFollowRedirectEnabled() {
 			return http.ErrUseLastResponse
@@ -991,6 +1062,18 @@ func (t *HTTPTask) buildCheckRedirect() func(req *http.Request, via []*http.Requ
 			}
 			return wrapHTTPPolicyError(fmt.Errorf("redirect to unsupported scheme %q is not allowed", scheme))
 		}
+		if t.protocol == ProtocolHTTP2Only && isPlainHTTP(t.URL) && strings.EqualFold(req.URL.Scheme, "https") {
+			return wrapHTTPPolicyError(errors.New("HTTP/2-only cleartext request cannot redirect to HTTPS"))
+		}
+		if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
+			if !strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) {
+				// Prevent inherited custom Host overrides from leaking virtual-host cookies to another server.
+				req.Host = ""
+			}
+		}
+		if len(via) > 0 && via[0] != nil && !sameHTTPOrigin(via[0].URL, req.URL) {
+			stripSensitiveRedirectHeaders(req.Header, secureVals)
+		}
 		if t.getResolvedIPValidator() != nil && t.proxyFunc != nil {
 			proxyURL, err := t.proxyFunc(req)
 			if err != nil {
@@ -1001,6 +1084,88 @@ func (t *HTTPTask) buildCheckRedirect() func(req *http.Request, via []*http.Requ
 			}
 		}
 		return nil
+	}
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
+func (t *HTTPTask) secureHeaderValues() []string {
+	if t.Task == nil {
+		return nil
+	}
+	var values []string
+	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars} {
+		for _, v := range vars {
+			if v == nil {
+				continue
+			}
+			if v.Secure && v.Value != "" {
+				values = append(values, v.Value)
+			}
+			if gv := t.globalVars[v.ID]; v.Type == TypeVariableGlobal && (v.Secure || gv.Secure) && gv.Value != "" {
+				values = append(values, gv.Value)
+			}
+		}
+	}
+	return values
+}
+
+func stripSensitiveRedirectHeaders(h http.Header, secureVals []string) {
+	if h == nil {
+		return
+	}
+	for _, key := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"X-Api-Key",
+		"X-Auth-Token",
+		"X-Token",
+		"Cookie",
+		"Cookie2",
+	} {
+		h.Del(key)
+	}
+	if len(secureVals) == 0 {
+		return
+	}
+	for k, vals := range h {
+		for _, val := range vals {
+			matched := false
+			for _, secret := range secureVals {
+				if secret != "" && strings.Contains(val, secret) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				h.Del(k)
+				break
+			}
+		}
 	}
 }
 
@@ -1017,44 +1182,71 @@ func (t *HTTPTask) newRunClient(reqURL *url.URL, req *http.Request) (*http.Clien
 		if err != nil {
 			return nil, fmt.Errorf("create cookie jar failed: %w", err)
 		}
-		seedManualCookies(jar, reqURL, req)
+		if err := seedManualCookies(jar, reqURL, req); err != nil {
+			return nil, err
+		}
 		runClient.Jar = jar
 	}
 
 	return &runClient, nil
 }
 
-func seedManualCookies(jar http.CookieJar, reqURL *url.URL, req *http.Request) {
+func seedManualCookies(jar http.CookieJar, reqURL *url.URL, req *http.Request) error {
 	if jar == nil || reqURL == nil || req == nil {
-		return
+		return nil
 	}
-	if len(req.Header.Values("Cookie")) == 0 {
-		return
-	}
-	parsed := req.Cookies()
-	if len(parsed) == 0 {
-		return
+	rawLines := req.Header.Values("Cookie")
+	if len(rawLines) == 0 {
+		return nil
 	}
 
 	secure := strings.EqualFold(reqURL.Scheme, "https")
-	seeded := make([]*http.Cookie, 0, len(parsed))
-	for _, c := range parsed {
-		if c == nil || c.Name == "" {
+	seeded := make([]*http.Cookie, 0)
+	for _, line := range rawLines {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		seeded = append(seeded, &http.Cookie{
-			Name:   c.Name,
-			Value:  c.Value,
-			Path:   "/",
-			Secure: secure,
-		})
+		parsed, err := http.ParseCookie(line)
+		if err != nil {
+			return fmt.Errorf("invalid manual cookie header: %w", err)
+		}
+		for _, c := range parsed {
+			if c == nil || c.Name == "" {
+				continue
+			}
+			seeded = append(seeded, &http.Cookie{
+				Name:   c.Name,
+				Value:  c.Value,
+				Path:   "/",
+				Secure: secure,
+			})
+		}
 	}
 	if len(seeded) == 0 {
-		return
+		req.Header.Del("Cookie")
+		return nil
 	}
 
-	jar.SetCookies(reqURL, seeded)
+	jarURL := *reqURL
+	if req.Host != "" {
+		jarURL.Host = req.Host
+	}
+	jar.SetCookies(&jarURL, seeded)
 	req.Header.Del("Cookie")
+	return nil
+}
+
+func classifyHTTPDNSError(err error, dnsErr *net.DNSError) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || (dnsErr != nil && dnsErr.Timeout()):
+		return errors.New("DNS lookup timed out")
+	case dnsErr != nil && dnsErr.IsNotFound:
+		return errors.New("DNS found no address for this host")
+	case dnsErr != nil && dnsErr.IsTemporary:
+		return errors.New("temporary DNS lookup failure, retry later")
+	default:
+		return errors.New("DNS lookup failed")
+	}
 }
 
 func sanitizeHTTPDoError(err error, initialURL *url.URL) error {
@@ -1066,25 +1258,35 @@ func sanitizeHTTPDoError(err error, initialURL *url.URL) error {
 		return policyErr.err
 	}
 
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return classifyHTTPDNSError(err, dnsErr)
+	}
+
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.URL != "" {
-		initial := ""
-		if initialURL != nil {
-			initial = initialURL.String()
+	if errors.As(err, &urlErr) {
+		if urlErr.Err != nil && strings.Contains(urlErr.Err.Error(), "Location header") {
+			return errors.New("invalid redirect Location header")
 		}
-		if urlErr.URL != initial {
-			if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil &&
-				(parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "") {
-				sanitized := *parsed
-				sanitized.User = nil
-				sanitized.RawQuery = ""
-				sanitized.ForceQuery = false
-				sanitized.Fragment = ""
-				sanitized.RawFragment = ""
-				return &url.Error{
-					Op:  urlErr.Op,
-					URL: sanitized.String(),
-					Err: urlErr.Err,
+		if urlErr.URL != "" {
+			initial := ""
+			if initialURL != nil {
+				initial = initialURL.String()
+			}
+			if urlErr.URL != initial {
+				if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil &&
+					(parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "") {
+					sanitized := *parsed
+					sanitized.User = nil
+					sanitized.RawQuery = ""
+					sanitized.ForceQuery = false
+					sanitized.Fragment = ""
+					sanitized.RawFragment = ""
+					return &url.Error{
+						Op:  urlErr.Op,
+						URL: sanitized.String(),
+						Err: urlErr.Err,
+					}
 				}
 			}
 		}
@@ -1093,13 +1295,16 @@ func sanitizeHTTPDoError(err error, initialURL *url.URL) error {
 }
 
 func (t *HTTPTask) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialCtx, cancel := t.withRunContext(ctx)
+	defer cancel()
+
 	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
+		Timeout:   t.httpTimeout,
 		KeepAlive: 30 * time.Second,
 	}
 	validator := t.getResolvedIPValidator()
 	if validator == nil {
-		return dialer.DialContext(ctx, network, addr)
+		return dialer.DialContext(dialCtx, network, addr)
 	}
 
 	host, port, err := net.SplitHostPort(addr)
@@ -1107,11 +1312,93 @@ func (t *HTTPTask) dialContext(ctx context.Context, network, addr string) (net.C
 		return nil, err
 	}
 
-	ips, err := t.resolveAndValidateIPs(ctx, host, validator)
+	ips, err := t.resolveAndValidateIPs(dialCtx, host, validator)
 	if err != nil {
 		return nil, err
 	}
 
+	return dialValidatedIPs(dialCtx, dialer, network, port, ips)
+}
+
+func dialValidatedIPs(
+	ctx context.Context,
+	dialer *net.Dialer,
+	network, port string,
+	ips []net.IPAddr,
+) (net.Conn, error) {
+	var v4, v6 []net.IPAddr
+	for _, ipAddr := range ips {
+		if ipAddr.IP.To4() != nil {
+			v4 = append(v4, ipAddr)
+		} else {
+			v6 = append(v6, ipAddr)
+		}
+	}
+	if len(v4) == 0 || len(v6) == 0 {
+		return dialIPList(ctx, dialer, network, port, ips)
+	}
+
+	// Dual-stack staggered fallback (Happy Eyeballs) across validated address families.
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan dialResult, 2)
+	primaryFailed := make(chan struct{})
+
+	go func() {
+		conn, err := dialIPList(dialCtx, dialer, network, port, v4)
+		if err != nil {
+			close(primaryFailed)
+		}
+		results <- dialResult{conn: conn, err: err}
+	}()
+
+	go func() {
+		timer := time.NewTimer(dualStackFallbackWait)
+		defer timer.Stop()
+		select {
+		case <-dialCtx.Done():
+			results <- dialResult{err: dialCtx.Err()}
+			return
+		case <-primaryFailed:
+		case <-timer.C:
+		}
+		conn, err := dialIPList(dialCtx, dialer, network, port, v6)
+		results <- dialResult{conn: conn, err: err}
+	}()
+
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err == nil && res.conn != nil {
+			cancel()
+			go func(remaining int) {
+				for j := 0; j < remaining; j++ {
+					late := <-results
+					if late.conn != nil {
+						_ = late.conn.Close()
+					}
+				}
+			}(1 - i)
+			return res.conn, nil
+		}
+		if firstErr == nil {
+			firstErr = res.err
+		}
+	}
+	return nil, firstErr
+}
+
+func dialIPList(
+	ctx context.Context,
+	dialer *net.Dialer,
+	network, port string,
+	ips []net.IPAddr,
+) (net.Conn, error) {
 	var lastErr error
 	for _, ipAddr := range ips {
 		target := net.JoinHostPort(ipAddr.String(), port)
@@ -1190,12 +1477,15 @@ func (t *HTTPTask) newHTTP3RoundTripper(tlsConfig *tls.Config, httpTimeout time.
 	return &http3.Transport{
 		TLSClientConfig: tlsConfig,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			dialCtx, cancel := t.withRunContext(ctx)
+			defer cancel()
+
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
 			}
 
-			ips, err := t.resolveAndValidateIPs(ctx, host, t.getResolvedIPValidator())
+			ips, err := t.resolveAndValidateIPs(dialCtx, host, t.getResolvedIPValidator())
 			if err != nil {
 				return nil, err
 			}
@@ -1215,7 +1505,7 @@ func (t *HTTPTask) newHTTP3RoundTripper(tlsConfig *tls.Config, httpTimeout time.
 			for _, ip := range ips {
 				resolvedAddr := net.JoinHostPort(ip.String(), port)
 				connectStart := time.Now()
-				conn, err := quic.DialAddrEarly(ctx, resolvedAddr, dialTLSConfig, dialQUICConfig)
+				conn, err := quic.DialAddrEarly(dialCtx, resolvedAddr, dialTLSConfig, dialQUICConfig)
 				// For HTTP/3, response_connection is QUIC connection setup time, not TCP connect time.
 				t.connectionTime = float64(time.Since(connectStart)) / float64(time.Microsecond)
 				if err != nil {
@@ -1230,9 +1520,9 @@ func (t *HTTPTask) newHTTP3RoundTripper(tlsConfig *tls.Config, httpTimeout time.
 					t.sslTime = float64(time.Since(handshakeStart)) / float64(time.Microsecond)
 					t.destIP = ip.IP.String()
 					return conn, nil
-				case <-ctx.Done():
-					_ = conn.CloseWithError(quic.ApplicationErrorCode(0), ctx.Err().Error())
-					return nil, ctx.Err()
+				case <-dialCtx.Done():
+					_ = conn.CloseWithError(quic.ApplicationErrorCode(0), dialCtx.Err().Error())
+					return nil, dialCtx.Err()
 				case <-conn.Context().Done():
 					lastErr = conn.Context().Err()
 					continue
@@ -1343,6 +1633,7 @@ func (t *HTTPTask) initTask() {
 	if t.Task == nil {
 		t.Task = &Task{}
 	}
+	t.ensureRuntimePolicy()
 }
 
 func (t *HTTPTask) renderTemplate(fm template.FuncMap) error {
