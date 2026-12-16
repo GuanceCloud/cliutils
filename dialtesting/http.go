@@ -1191,6 +1191,59 @@ func (t *HTTPTask) newRunClient(reqURL *url.URL, req *http.Request) (*http.Clien
 	return &runClient, nil
 }
 
+type cookieJarHostProbe struct {
+	gotHost string
+}
+
+func (p *cookieJarHostProbe) SetCookies(*url.URL, []*http.Cookie) {}
+
+func (p *cookieJarHostProbe) Cookies(u *url.URL) []*http.Cookie {
+	if u != nil {
+		p.gotHost = u.Host
+	}
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+var (
+	httpClientJarUsesReqHostOnce sync.Once
+	httpClientJarUsesReqHost     bool
+)
+
+// httpClientUsesRequestHostForJar detects whether the active Go runtime's
+// net/http.Client looks up cookies using req.Host (Go 1.26+) or req.URL.Host
+// (Go 1.25 and earlier) without performing any network I/O.
+func httpClientUsesRequestHostForJar() bool {
+	httpClientJarUsesReqHostOnce.Do(func() {
+		probe := &cookieJarHostProbe{}
+		cli := &http.Client{
+			Jar: probe,
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+		}
+		req, err := http.NewRequest(http.MethodGet, "http://url-host.invalid/", nil)
+		if err != nil {
+			return
+		}
+		req.Host = "override-host.invalid"
+		resp, err := cli.Do(req)
+		if err == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+		httpClientJarUsesReqHost = strings.EqualFold(probe.gotHost, "override-host.invalid")
+	})
+	return httpClientJarUsesReqHost
+}
+
 func seedManualCookies(jar http.CookieJar, reqURL *url.URL, req *http.Request) error {
 	if jar == nil || reqURL == nil || req == nil {
 		return nil
@@ -1228,7 +1281,7 @@ func seedManualCookies(jar http.CookieJar, reqURL *url.URL, req *http.Request) e
 	}
 
 	jarURL := *reqURL
-	if req.Host != "" {
+	if req.Host != "" && httpClientUsesRequestHostForJar() {
 		jarURL.Host = req.Host
 	}
 	jar.SetCookies(&jarURL, seeded)
