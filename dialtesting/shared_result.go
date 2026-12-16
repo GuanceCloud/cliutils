@@ -6,8 +6,10 @@
 package dialtesting
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"sort"
@@ -70,7 +72,7 @@ func (t *Task) protectResult(tags map[string]string, fields map[string]any, stri
 			continue
 		}
 		switch key {
-		case "task", "config_vars", "connection_status", "tls_version", "error_code", "failure_type":
+		case "task", "config_vars", "connection_status", "tls_version", "error_code", "failure_type", "browser_run_id":
 			continue
 		case "fail_reason":
 			if sanitizedReason != "" {
@@ -167,13 +169,9 @@ func (t *Task) sharedMessage(
 		message["request_body"] = body
 		notSave := httpTask.AdvanceOptions != nil && httpTask.AdvanceOptions.Secret != nil && httpTask.AdvanceOptions.Secret.NoSaveResponseBody
 		if !strictShared && tags["status"] == "FAIL" && !notSave && httpTask.resp != nil {
-			// Scrub raw response body before MaxBodySize truncation so credentials
-			// cannot straddle the cut boundary.
-			respBody := scrub.Replace(string(httpTask.respBody))
-			if len(respBody) > MaxBodySize {
-				respBody = strings.ToValidUTF8(respBody[:MaxBodySize], "") + "..."
-			}
-			message["response_body"] = respBody
+			// Stream-scrub raw response body up to MaxBodySize so credentials
+			// cannot straddle the cut boundary and large bodies cannot amplify memory.
+			message["response_body"] = scrubTruncate(scrub, string(httpTask.respBody), MaxBodySize)
 			respHeader := make(map[string][]string, len(httpTask.resp.Header))
 			for k, vals := range httpTask.resp.Header {
 				scrubbedVals := make([]string, len(vals))
@@ -417,6 +415,64 @@ func (t *Task) sharedRedactor() *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
+var errScrubLimit = errors.New("scrub limit reached")
+
+type limitedScrubWriter struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (w *limitedScrubWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	remain := w.limit - w.buf.Len()
+	if remain <= 0 {
+		w.truncated = true
+		return 0, errScrubLimit
+	}
+	if len(p) > remain {
+		w.buf.Write(p[:remain])
+		w.truncated = true
+		return remain, errScrubLimit
+	}
+	w.buf.Write(p)
+	return len(p), nil
+}
+
+func (w *limitedScrubWriter) WriteString(s string) (int, error) {
+	if len(s) == 0 {
+		return 0, nil
+	}
+	remain := w.limit - w.buf.Len()
+	if remain <= 0 {
+		w.truncated = true
+		return 0, errScrubLimit
+	}
+	if len(s) > remain {
+		w.buf.WriteString(s[:remain])
+		w.truncated = true
+		return remain, errScrubLimit
+	}
+	w.buf.WriteString(s)
+	return len(s), nil
+}
+
+func scrubTruncate(scrub *strings.Replacer, raw string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	w := &limitedScrubWriter{limit: limit}
+	w.buf.Grow(min(len(raw), limit))
+	_, _ = scrub.WriteString(w, raw)
+	out := w.buf.String()
+	if w.truncated {
+		return strings.ToValidUTF8(out, "") + "..."
+	}
+	return out
+}
+
 func formatExtractedSecret(value any) string {
 	if s, ok := formatScalarNumber(value); ok {
 		return s
@@ -540,6 +596,12 @@ func scrubResultValueWithMode(value any, scrub *strings.Replacer, strictShared, 
 			delete(v, "value")
 		}
 		for key, item := range v {
+			if !strictShared {
+				switch key {
+				case "screenshot", "browser_run_id", "started_at", "ended_at":
+					continue
+				}
+			}
 			if preserveDNSEnums {
 				switch key {
 				case "status", "error_code", "rcode", "type", "operator", "query_type", "record_type":

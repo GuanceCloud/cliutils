@@ -6,12 +6,15 @@
 package dialtesting
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -730,5 +733,155 @@ func TestInlineSecureReviewRegressions(t *testing.T) {
 		require.Len(t, steps, 2)
 		require.Equal(t, "seen:[redacted]", steps[1].ExtractedVars[0].Value)
 		require.Equal(t, "[a b]", steps[1].ExtractedVars[1].Value)
+	})
+
+	t.Run("http url error masks literal userinfo password alongside inline secret", func(t *testing.T) {
+		require.Equal(t, "http://user:xxxxx@host:8080/{{SEC}}", redactURLUserinfoPassword("http://user:literalpass@host:8080/{{SEC}}"))
+		require.Equal(t, "http://user:xxxxx@{{HOST}}:{{PORT}}/path", redactURLUserinfoPassword("http://user:p@ss@{{HOST}}:{{PORT}}/path"))
+		require.Equal(t, "http://user@host/path", redactURLUserinfoPassword("http://user@host/path"))
+		require.Equal(t, "http://host/path?email=a:b@c.com", redactURLUserinfoPassword("http://host/path?email=a:b@c.com"))
+
+		const literalPass = "literal-userinfo-pass-99"
+		const secret = "inline-path-secret-88"
+		// Bind and close a local listener to get an immediately refused port.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		task, err := NewTask(`{
+			"name": "http-userinfo-err",
+			"method": "GET",
+			"url": "http://alice:`+literalPass+`@`+addr+`/{{SEC}}",
+			"config_vars": [
+				{"name": "SEC", "value": "`+secret+`", "secure": true}
+			],
+			"success_when": [{"status_code": [{"is": "200"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		tags, fields := task.GetResults()
+		wire := resultJSON([]any{tags, fields})
+		require.NotContains(t, wire, secret)
+		require.NotContains(t, fields["fail_reason"], literalPass)
+		require.NotContains(t, fields["message"], literalPass)
+		require.Contains(t, fields["fail_reason"], "alice:xxxxx@")
+		require.Contains(t, fields["fail_reason"], "{{SEC}}")
+	})
+
+	t.Run("http large response body scrub stays bounded and redacts boundary secrets", func(t *testing.T) {
+		// 1. Expanding case: 1 MiB of "0" with short secret "0".
+		task, err := NewTask(`{
+			"name": "http-large-body",
+			"method": "GET",
+			"url": "http://example.invalid",
+			"config_vars": [
+				{"name": "ZERO", "value": "0", "secure": true}
+			],
+			"success_when": [{"status_code": [{"is": "200"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+
+		httpTask := task.(*HTTPTask)
+		httpTask.resp = &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}}
+		httpTask.respBody = bytes.Repeat([]byte("0"), 1<<20)
+
+		scrub := httpTask.sharedRedactor()
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		truncated := scrubTruncate(scrub, string(httpTask.respBody), MaxBodySize)
+		runtime.ReadMemStats(&after)
+		require.LessOrEqual(t, len(truncated), MaxBodySize+3)
+		require.True(t, strings.HasSuffix(truncated, "..."))
+		require.NotContains(t, truncated, "0")
+		// Bounded well below the ~70 MB full-expansion cost (raw string + 10 KiB buffer).
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(4<<20))
+
+		_, fields := task.GetResults()
+		var msg map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fields["message"].(string)), &msg))
+		respBody, _ := msg["response_body"].(string)
+		require.LessOrEqual(t, len(respBody), MaxBodySize+3)
+		require.NotContains(t, respBody, "0")
+
+		// 2. Boundary-straddling secret across MaxBodySize.
+		const boundarySecret = "BOUNDARY_SECRET_TOKEN_XYZ"
+		straddleBody := strings.Repeat("a", MaxBodySize-5) + boundarySecret + "tail"
+		straddleTask := &Task{ConfigVars: []*ConfigVar{{Name: "S", Value: boundarySecret, Secure: true}}}
+		straddleOut := scrubTruncate(straddleTask.sharedRedactor(), straddleBody, MaxBodySize)
+		require.NotContains(t, straddleOut, "BOUNDARY")
+		require.NotContains(t, straddleOut, boundarySecret)
+		require.LessOrEqual(t, len(straddleOut), MaxBodySize+3)
+
+		// 3. Shrinking case: repeated long secret beyond MaxBodySize leaves no partial leak.
+		longSecret := strings.Repeat("S", 100)
+		shrinkBody := strings.Repeat(longSecret, 200)
+		shrinkTask := &Task{ConfigVars: []*ConfigVar{{Name: "L", Value: longSecret, Secure: true}}}
+		shrinkOut := scrubTruncate(shrinkTask.sharedRedactor(), shrinkBody, MaxBodySize)
+		require.NotContains(t, shrinkOut, "SSS")
+		require.Equal(t, strings.Repeat("[redacted]", 200), shrinkOut)
+	})
+
+	t.Run("browser inline short secret preserves browser_run_id and screenshot metadata", func(t *testing.T) {
+		task := &BrowserTask{
+			Task: &Task{
+				Name: "browser-inline-short",
+				ConfigVars: []*ConfigVar{
+					{Name: "DIGIT", Value: "1", Secure: true},
+				},
+			},
+			result: browserDialRun{
+				RunID:      "run-12345",
+				Status:     "fail",
+				FailReason: "expected 1 to match",
+				Steps: []browserDialStep{
+					{
+						Seq:        1,
+						Name:       "login-1",
+						Status:     "fail",
+						StartedAt:  "2026-12-16T01:02:03Z",
+						EndedAt:    "2026-12-16T01:02:04Z",
+						Screenshot: "/tmp/run-12345/step-1.png",
+						Error:      &browserDialError{Message: "token 1 rejected"},
+					},
+				},
+				RetryRecords: []browserRetryRecord{
+					{
+						Attempt:      1,
+						BrowserRunID: "run-12345",
+						Status:       "fail",
+						StartedAt:    "2026-12-16T01:02:03Z",
+						EndedAt:      "2026-12-16T01:02:04Z",
+						FailReason:   "token 1 rejected",
+					},
+				},
+			},
+		}
+		task.child = task
+
+		_, fields := task.GetResults()
+		require.Equal(t, "run-12345", fields["browser_run_id"])
+		require.NotContains(t, fields["fail_reason"], "1")
+
+		var steps []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fields["steps"].(string)), &steps))
+		require.Len(t, steps, 1)
+		require.Equal(t, "/tmp/run-12345/step-1.png", steps[0]["screenshot"])
+		require.Equal(t, "2026-12-16T01:02:03Z", steps[0]["started_at"])
+		require.Equal(t, "2026-12-16T01:02:04Z", steps[0]["ended_at"])
+		stepErr, _ := steps[0]["error"].(map[string]any)
+		require.NotContains(t, stepErr["message"], "1")
+
+		var retries []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fields["retry_records"].(string)), &retries))
+		require.Len(t, retries, 1)
+		require.Equal(t, "run-12345", retries[0]["browser_run_id"])
+		require.Equal(t, "2026-12-16T01:02:03Z", retries[0]["started_at"])
+		require.Equal(t, "2026-12-16T01:02:04Z", retries[0]["ended_at"])
+		require.NotContains(t, retries[0]["fail_reason"], "1")
 	})
 }

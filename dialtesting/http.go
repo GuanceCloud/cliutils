@@ -647,7 +647,7 @@ result:
 		var urlErr *url.Error
 		if t.hasSecureValue() && t.rawTask != nil && t.rawTask.URL != "" && t.rawTask.URL != t.URL && errors.As(err, &urlErr) {
 			sanitized := *urlErr
-			sanitized.URL = t.rawTask.URL
+			sanitized.URL = redactURLUserinfoPassword(t.rawTask.URL)
 			t.reqError = sanitized.Error()
 		} else {
 			t.reqError = err.Error()
@@ -655,6 +655,32 @@ result:
 	}
 
 	return nil
+}
+
+// redactURLUserinfoPassword masks any password component in URL authority
+// without altering template placeholders in the rest of the URL.
+func redactURLUserinfoPassword(rawURL string) string {
+	schemeEnd := strings.Index(rawURL, "://")
+	if schemeEnd < 0 {
+		return rawURL
+	}
+	authStart := schemeEnd + 3
+	rest := rawURL[authStart:]
+	authEnd := strings.IndexAny(rest, "/?#")
+	authority := rest
+	if authEnd >= 0 {
+		authority = rest[:authEnd]
+	}
+	at := strings.LastIndexByte(authority, '@')
+	if at < 0 {
+		return rawURL
+	}
+	userinfo := authority[:at]
+	colon := strings.IndexByte(userinfo, ':')
+	if colon < 0 {
+		return rawURL
+	}
+	return rawURL[:authStart+colon+1] + "xxxxx" + rawURL[authStart+at:]
 }
 
 func (t *HTTPTask) getRequestBody() (io.Reader, error) {
