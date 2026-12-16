@@ -349,6 +349,13 @@ func (t *TCPTask) clear() {
 	t.traceroute = nil
 }
 
+// SetRunContext binds an optional parent context to constrain TCP execution
+// deadlines and honor cancellation.
+func (t *TCPTask) SetRunContext(ctx context.Context) {
+	t.initTask()
+	t.setParentRunContext(ctx)
+}
+
 func (t *TCPTask) run() error {
 	var d net.Dialer
 	baseCtx := t.getParentRunContext()
@@ -382,7 +389,7 @@ func (t *TCPTask) run() error {
 			stopClose()
 		}
 	}()
-	return t.runWithNetwork(ctx, net.DefaultResolver.LookupIP,
+	return t.runWithNetworkContext(runCtx, ctx, net.DefaultResolver.LookupIP,
 		func(ctx context.Context, network, address string) (net.Conn, error) {
 			conn, err := d.DialContext(ctx, network, address)
 			if err == nil && t.sharedTimeout {
@@ -394,6 +401,13 @@ func (t *TCPTask) run() error {
 }
 
 func (t *TCPTask) runWithNetwork(ctx context.Context,
+	resolve func(context.Context, string, string) ([]net.IP, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) error {
+	return t.runWithNetworkContext(context.Background(), ctx, resolve, dial)
+}
+
+func (t *TCPTask) runWithNetworkContext(runCtx, ctx context.Context,
 	resolve func(context.Context, string, string) ([]net.IP, error),
 	dial func(context.Context, string, string) (net.Conn, error),
 ) error {
@@ -459,34 +473,36 @@ func (t *TCPTask) runWithNetwork(ctx context.Context,
 		t.connectionStatus = "established"
 		if t.Message != "" { // send message and get response
 			msgDeadline := time.Now().Add(defaultTCPTimeout)
-			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(msgDeadline) {
-				msgDeadline = ctxDeadline
+			if runDeadline, ok := runCtx.Deadline(); ok && runDeadline.Before(msgDeadline) {
+				msgDeadline = runDeadline
 			}
-			stopMsgCancel := context.AfterFunc(ctx, func() {
-				_ = conn.SetDeadline(time.Now())
-			})
-			if err := ctx.Err(); err != nil {
-				t.messageError = err.Error()
-			} else if err := conn.SetDeadline(msgDeadline); err != nil {
-				t.messageError = err.Error()
-			} else if _, err := conn.Write([]byte(t.Message)); err != nil {
+			if err := conn.SetDeadline(msgDeadline); err != nil {
 				t.messageError = err.Error()
 			} else {
-				buf := make([]byte, 1024)
-				if n, err := conn.Read(buf); err != nil {
+				stopMsgCancel := context.AfterFunc(runCtx, func() {
+					_ = conn.SetDeadline(time.Now())
+				})
+				if err := runCtx.Err(); err != nil {
+					t.messageError = err.Error()
+				} else if _, err := conn.Write([]byte(t.Message)); err != nil {
 					t.messageError = err.Error()
 				} else {
-					t.responseMessage = string(buf[:n])
-					t.messageAvailable = true
+					buf := make([]byte, 1024)
+					if n, err := conn.Read(buf); err != nil {
+						t.messageError = err.Error()
+					} else {
+						t.responseMessage = string(buf[:n])
+						t.messageAvailable = true
+					}
 				}
+				stopMsgCancel()
 			}
-			stopMsgCancel()
 		}
 
 		_ = conn.Close() //nolint:errcheck
 	}
 
-	if t.EnableTraceroute && ctx.Err() == nil {
+	if t.EnableTraceroute && runCtx.Err() == nil {
 		routes, err := runTracerouteIP(hostIP.String(), t.TracerouteConfig)
 		if err != nil {
 			t.tracerouteError = err.Error()

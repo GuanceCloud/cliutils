@@ -68,6 +68,7 @@ func TestWebsocketTaskSetRunContextCancelsSilentPeer(t *testing.T) {
 	start := time.Now()
 	_ = task.Run()
 	require.Less(t, time.Since(start), time.Second)
+	<-ctx.Done()
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 }
 
@@ -121,6 +122,7 @@ func TestTCPTaskSetRunContextCancelsSilentMessagePeer(t *testing.T) {
 	start := time.Now()
 	_ = task.Run()
 	require.Less(t, time.Since(start), time.Second)
+	<-ctx.Done()
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 }
 
@@ -242,5 +244,6 @@ func TestICMPTaskSetRunContextCancelsSemaphoreWait(t *testing.T) {
 	start := time.Now()
 	_ = task.Run()
 	require.Less(t, time.Since(start), time.Second)
+	<-ctx.Done()
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 }

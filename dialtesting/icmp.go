@@ -315,6 +315,13 @@ func (t *ICMPTask) clear() {
 	t.traceroute = nil
 }
 
+// SetRunContext binds an optional parent context to constrain ICMP probe
+// semaphore waits, DNS lookup, packet reads, and inter-packet intervals.
+func (t *ICMPTask) SetRunContext(ctx context.Context) {
+	t.initTask()
+	t.setParentRunContext(ctx)
+}
+
 func (t *ICMPTask) run() error {
 	baseCtx := t.getParentRunContext()
 	if baseCtx == nil {
@@ -626,9 +633,6 @@ func doPingContext(parentCtx context.Context, timeout time.Duration, target stri
 
 		rb = make([]byte, 65536)
 		deadline := time.Now().Add(timeout)
-		if ctxDeadline, ok := parentCtx.Deadline(); ok && ctxDeadline.Before(deadline) {
-			deadline = ctxDeadline
-		}
 		err = icmpConn.SetReadDeadline(deadline)
 		if err != nil {
 			return 0, false, fmt.Errorf("error setting socket deadline: %w", err)
@@ -637,6 +641,9 @@ func doPingContext(parentCtx context.Context, timeout time.Duration, target stri
 			_ = icmpConn.SetReadDeadline(time.Now())
 		})
 		defer stopCancel()
+		if err := parentCtx.Err(); err != nil {
+			return 0, false, err
+		}
 	}
 
 	for {

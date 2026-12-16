@@ -567,6 +567,13 @@ func (t *GRPCTask) getJSONRequest() string {
 	return ""
 }
 
+// SetRunContext binds an optional parent context to constrain gRPC dial,
+// service discovery, and RPC execution.
+func (t *GRPCTask) SetRunContext(ctx context.Context) {
+	t.initTask()
+	t.setParentRunContext(ctx)
+}
+
 func (t *GRPCTask) run() error {
 	opt := t.AdvanceOptions
 	if opt == nil || opt.RequestOptions == nil {

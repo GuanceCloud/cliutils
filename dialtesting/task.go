@@ -209,9 +209,7 @@ type taskRunContext struct {
 
 var taskRunCtxInitMu sync.Mutex
 
-// SetRunContext binds an optional parent context to constrain execution
-// deadlines and honor cancellation (for example, debug timeouts or shutdown).
-func (t *Task) SetRunContext(ctx context.Context) {
+func (t *Task) setParentRunContext(ctx context.Context) {
 	if t == nil {
 		return
 	}

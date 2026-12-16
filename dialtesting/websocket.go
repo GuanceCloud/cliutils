@@ -308,6 +308,13 @@ func (t *WebsocketTask) extractCertificateInfo(conn net.Conn) {
 	}
 }
 
+// SetRunContext binds an optional parent context to constrain WebSocket
+// dial, upgrade, and message exchange deadlines and cancellation.
+func (t *WebsocketTask) SetRunContext(ctx context.Context) {
+	t.initTask()
+	t.setParentRunContext(ctx)
+}
+
 func (t *WebsocketTask) run() error {
 	baseCtx := t.getParentRunContext()
 	if baseCtx == nil {
@@ -357,9 +364,21 @@ func (t *WebsocketTask) run() error {
 	}
 
 	// Create a dialer with appropriate TLS configuration
+	var stopDialCancel func() bool
+	defer func() {
+		if stopDialCancel != nil {
+			stopDialCancel()
+		}
+	}()
 	dialer := *websocket.DefaultDialer // Create a copy to avoid modifying the global default
-	dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, dialTarget)
+	dialer.NetDialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(dialCtx, network, dialTarget)
+		if err == nil {
+			stopDialCancel = context.AfterFunc(ctx, func() {
+				_ = conn.SetDeadline(time.Now())
+			})
+		}
+		return conn, err
 	}
 
 	// For wss scheme, we need to set InsecureSkipVerify to true for self-signed certificates
@@ -401,10 +420,6 @@ func (t *WebsocketTask) run() error {
 
 func (t *WebsocketTask) getMessage(ctx context.Context, c *websocket.Conn) {
 	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			t.reqError = err.Error()
-			return
-		}
 		if deadline, ok := ctx.Deadline(); ok {
 			if err := c.SetWriteDeadline(deadline); err != nil {
 				t.reqError = err.Error()
@@ -421,6 +436,10 @@ func (t *WebsocketTask) getMessage(ctx context.Context, c *websocket.Conn) {
 			}
 		})
 		defer stopCancel()
+		if err := ctx.Err(); err != nil {
+			t.reqError = err.Error()
+			return
+		}
 	}
 
 	err := c.WriteMessage(websocket.TextMessage, []byte(t.Message))

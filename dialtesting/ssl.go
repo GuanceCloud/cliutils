@@ -274,6 +274,13 @@ func (t *SSLTask) clear() {
 	t.certIssuer = ""
 }
 
+// SetRunContext binds an optional parent context to constrain SSL dial and
+// TLS handshake execution.
+func (t *SSLTask) SetRunContext(ctx context.Context) {
+	t.initTask()
+	t.setParentRunContext(ctx)
+}
+
 func (t *SSLTask) run() error {
 	baseCtx := t.getParentRunContext()
 	if baseCtx == nil {
