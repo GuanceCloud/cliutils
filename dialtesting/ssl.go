@@ -139,7 +139,7 @@ func (t *SSLTask) checkResult() (reasons []string, succFlag bool) {
 		}
 
 		for _, v := range chk.Subject {
-			if err := v.check(t.certSubject, "SSL certificate subject"); err != nil {
+			if err := v.checkWithRedact(t.certSubject, "SSL certificate subject", t.hasSecureValue()); err != nil {
 				reasons = append(reasons, err.Error())
 			} else {
 				succFlag = true
@@ -147,7 +147,7 @@ func (t *SSLTask) checkResult() (reasons []string, succFlag bool) {
 		}
 
 		for _, v := range chk.Issuer {
-			if err := v.check(t.certIssuer, "SSL certificate issuer"); err != nil {
+			if err := v.checkWithRedact(t.certIssuer, "SSL certificate issuer", t.hasSecureValue()); err != nil {
 				reasons = append(reasons, err.Error())
 			} else {
 				succFlag = true
@@ -155,7 +155,7 @@ func (t *SSLTask) checkResult() (reasons []string, succFlag bool) {
 		}
 
 		for _, v := range chk.TLSVersion {
-			if err := v.check(t.tlsVersion, "TLS version"); err != nil {
+			if err := v.checkWithOptions(t.tlsVersion, "TLS version", t.hasSecureValue(), false); err != nil {
 				reasons = append(reasons, err.Error())
 			} else {
 				succFlag = true

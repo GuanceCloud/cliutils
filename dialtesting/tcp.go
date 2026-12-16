@@ -206,7 +206,7 @@ func (t *TCPTask) checkResult() (reasons []string, succFlag bool) {
 					reasons = append(reasons, "TCP response message unavailable: no response received")
 					continue
 				}
-				if err := v.check(t.responseMessage, "response message"); err != nil {
+				if err := v.checkWithRedact(t.responseMessage, "response message", t.hasSecureValue()); err != nil {
 					reasons = append(reasons, err.Error())
 				} else {
 					succFlag = true
@@ -402,7 +402,7 @@ func (t *TCPTask) runWithNetwork(ctx context.Context,
 			ips, err = lookupIP(t.Host)
 		}
 		t.reqDNSCost = time.Since(start)
-		if (err != nil || len(ips) == 0) && t.hasSecureSharedValue() {
+		if (err != nil || len(ips) == 0) && t.hasSecureValue() {
 			// Resolver errors can contain both the rendered host and the DNS server.
 			var dns *net.DNSError
 			errors.As(err, &dns)

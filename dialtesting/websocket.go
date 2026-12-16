@@ -178,7 +178,7 @@ func (t *WebsocketTask) checkResult() (reasons []string, succFlag bool) {
 		// check message
 		if chk.ResponseMessage != nil {
 			for _, v := range chk.ResponseMessage {
-				if err := v.check(t.responseMessage, "response message"); err != nil {
+				if err := v.checkWithRedact(t.responseMessage, "response message", t.hasSecureValue()); err != nil {
 					reasons = append(reasons, err.Error())
 				} else {
 					succFlag = true
@@ -190,7 +190,7 @@ func (t *WebsocketTask) checkResult() (reasons []string, succFlag bool) {
 		if t.resp != nil {
 			for k, vs := range chk.Header {
 				for _, v := range vs {
-					if err := v.check(t.resp.Header.Get(k), fmt.Sprintf("Websocket header `%s'", k)); err != nil {
+					if err := v.checkWithRedact(t.resp.Header.Get(k), fmt.Sprintf("Websocket header `%s'", k), t.hasSecureValue()); err != nil {
 						reasons = append(reasons, err.Error())
 					} else {
 						succFlag = true

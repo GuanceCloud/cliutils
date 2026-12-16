@@ -19,7 +19,7 @@ const sharedFailure = "dialtesting request failed"
 
 // Use the saved task for configuration, including computed templates that
 // cannot be reconstructed by replacing the final variable value.
-func (t *Task) protectSharedResult(tags map[string]string, fields map[string]any) {
+func (t *Task) protectResult(tags map[string]string, fields map[string]any, strictShared bool) {
 	scrub := t.sharedRedactor()
 	var raw map[string]any
 	if json.Unmarshal([]byte(t.getRawTask()), &raw) != nil || raw == nil {
@@ -29,8 +29,12 @@ func (t *Task) protectSharedResult(tags map[string]string, fields map[string]any
 	fields["task"] = resultJSON(raw)
 	for key, value := range tags {
 		switch key {
-		case "status", "method", "proto", "browser_engine", "dns_protocol", "status_code_class", "viewport":
+		case "status", "proto", "browser_engine", "dns_protocol", "status_code_class", "viewport":
 			continue
+		case "method":
+			if t.Class() == ClassGRPC {
+				tags[key] = scrub.Replace(value)
+			}
 		case "status_code_string":
 			if code, ok := fields["status_code"].(int); ok {
 				tags[key] = strings.TrimSpace(strconv.Itoa(code) + " " + http.StatusText(code))
@@ -39,8 +43,22 @@ func (t *Task) protectSharedResult(tags map[string]string, fields map[string]any
 			tags[key] = scrub.Replace(value)
 		}
 	}
-	tags["name"] = t.Name
+	if _, isDNS := t.child.(*DNSTask); !isDNS && t.Name != "" {
+		tags["name"] = scrub.Replace(t.Name)
+	}
 	restoreSharedTargets(raw, tags)
+
+	// Compute the sanitized failure reason once before iterating fields so
+	// fields["fail_reason"] and fields["message"] stay deterministic.
+	var sanitizedReason string
+	if reason, ok := fields["fail_reason"].(string); ok && reason != "" {
+		if strictShared {
+			sanitizedReason = safeSharedFailure(reason)
+		} else {
+			sanitizedReason = scrub.Replace(reason)
+		}
+	}
+
 	for key, value := range fields {
 		text, ok := value.(string)
 		if !ok {
@@ -53,23 +71,29 @@ func (t *Task) protectSharedResult(tags map[string]string, fields map[string]any
 		case "task", "config_vars", "connection_status", "tls_version", "error_code", "failure_type":
 			continue
 		case "fail_reason":
-			if text != "" {
-				fields[key] = safeSharedFailure(text)
+			if sanitizedReason != "" {
+				fields[key] = sanitizedReason
 			}
 		case "message":
-			fields[key] = t.sharedMessage(raw, tags, fields, text)
+			fields[key] = t.sharedMessage(raw, tags, fields, text, sanitizedReason, strictShared, scrub)
 		case "sent_message":
 			fields[key], _ = raw["message"].(string)
 		case "response_message":
 			if text != "" {
-				fields[key] = "[redacted]"
+				if strictShared {
+					fields[key] = "[redacted]"
+				} else {
+					fields[key] = scrub.Replace(text)
+				}
 			}
 		case "steps":
 			if t.Class() != ClassMulti {
-				fields[key] = scrubResultJSON(text, scrub)
+				fields[key] = scrubResultJSONWithMode(text, scrub, strictShared, false)
 			}
-		case "retry_records", "browser_config_vars", "dns_queries", "assertion_results", "traceroute":
-			fields[key] = scrubResultJSON(text, scrub)
+		case "dns_queries", "assertion_results":
+			fields[key] = scrubResultJSONWithMode(text, scrub, strictShared, true)
+		case "retry_records", "browser_config_vars", "traceroute":
+			fields[key] = scrubResultJSONWithMode(text, scrub, strictShared, false)
 		default:
 			fields[key] = scrub.Replace(text)
 		}
@@ -102,12 +126,29 @@ func restoreSharedTargets(raw map[string]any, tags map[string]string) {
 
 // A remote response or transport error can echo an arbitrarily transformed
 // request. Only reconstruct the request side of the diagnostic message.
-func (t *Task) sharedMessage(raw map[string]any, tags map[string]string, fields map[string]any, original string) string {
+func (t *Task) sharedMessage(
+	raw map[string]any,
+	tags map[string]string,
+	fields map[string]any,
+	original string,
+	sanitizedReason string,
+	strictShared bool,
+	scrub *strings.Replacer,
+) string {
 	message := map[string]any{"status": tags["status"]}
 	switch t.child.(type) {
 	case *MultiTask:
 		// The last HTTP step already produced a safe display message.
 		return original
+	case *DNSTask:
+		if !strictShared {
+			dnsMessage := map[string]any{
+				"status":      tags["status"],
+				"error_code":  fields["error_code"],
+				"fail_reason": sanitizedReason,
+			}
+			return boundJSONMessage(dnsMessage, MaxMsgSize)
+		}
 	case *HTTPTask:
 		options, _ := raw["advance_options"].(map[string]any)
 		request, _ := options["request_options"].(map[string]any)
@@ -121,27 +162,96 @@ func (t *Task) sharedMessage(raw map[string]any, tags map[string]string, fields 
 		}
 		message["request_header"] = headers
 		message["request_body"] = body
+		if !strictShared && tags["status"] == "FAIL" {
+			var orig map[string]any
+			if json.Unmarshal([]byte(original), &orig) == nil {
+				if respBody, ok := orig["response_body"].(string); ok {
+					message["response_body"] = scrub.Replace(respBody)
+				}
+				if respHeader, ok := orig["response_header"]; ok {
+					message["response_header"] = scrubAnyValue(respHeader, scrub, nil)
+				}
+			}
+		}
+	case *WebsocketTask:
+		if !strictShared && tags["status"] == "FAIL" {
+			var orig map[string]any
+			if json.Unmarshal([]byte(original), &orig) == nil {
+				if respHeader, ok := orig["response_header"]; ok {
+					message["response_header"] = scrubAnyValue(respHeader, scrub, nil)
+				}
+			}
+		}
+	case *GRPCTask:
+		if !strictShared {
+			var orig map[string]any
+			if json.Unmarshal([]byte(original), &orig) == nil {
+				if resp, ok := orig["response"].(string); ok {
+					message["response"] = scrub.Replace(resp)
+				}
+			}
+		}
 	case *BrowserTask, *NetPathTask:
+		if !strictShared {
+			out := scrub.Replace(original)
+			if len(out) > MaxMsgSize {
+				return strings.ToValidUTF8(out[:MaxMsgSize], "")
+			}
+			return out
+		}
 		if tags["status"] == "FAIL" {
 			return sharedFailure
 		}
 		return original
 	}
 	if tags["status"] == "FAIL" {
-		reason, _ := fields["fail_reason"].(string)
-		message["fail_reason"] = safeSharedFailure(reason)
+		message["fail_reason"] = sanitizedReason
 	} else if duration, ok := fields["response_time"]; ok {
 		message["response_time"] = duration
 	}
-	if data := resultJSON(message); len(data) <= MaxMsgSize {
+	return boundJSONMessage(message, MaxMsgSize)
+}
+
+func boundJSONMessage(message map[string]any, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if data := resultJSON(message); len(data) <= limit {
 		return data
 	}
-	delete(message, "request_body")
-	if data := resultJSON(message); len(data) <= MaxMsgSize {
+	for _, key := range []string{"response_body", "response_header", "response", "request_body", "request_header"} {
+		delete(message, key)
+		if data := resultJSON(message); len(data) <= limit {
+			return data
+		}
+	}
+	if reason, ok := message["fail_reason"].(string); ok && reason != "" {
+		// Binary search the longest valid UTF-8 prefix whose JSON encoding fits within limit.
+		low, high := 0, len(reason)
+		best := ""
+		for low <= high {
+			mid := (low + high) / 2
+			candidate := strings.ToValidUTF8(reason[:mid], "") + "..."
+			message["fail_reason"] = candidate
+			encoded := resultJSON(message)
+			if len(encoded) <= limit {
+				best = encoded
+				low = mid + 1
+			} else {
+				high = mid - 1
+			}
+		}
+		if best != "" {
+			return best
+		}
+	}
+	if data := resultJSON(map[string]any{"status": message["status"]}); len(data) <= limit {
 		return data
 	}
-	delete(message, "request_header")
-	return resultJSON(message)
+	if limit >= 2 {
+		return "{}"
+	}
+	return ""
 }
 
 func resultJSON(value any) string {
@@ -207,9 +317,13 @@ func sanitizeSharedConfig(obj map[string]any, scrub *strings.Replacer) {
 	}
 }
 
-func (t *Task) sharedRedactor() *strings.Replacer {
+func (t *Task) secureValues() []string {
 	var values []string
-	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars} {
+	varGroups := [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars, t.runExtractedVars}
+	if multi, ok := t.child.(*MultiTask); ok {
+		varGroups = append(varGroups, multi.stepSecureInlineVars())
+	}
+	for _, vars := range varGroups {
 		for _, v := range vars {
 			if v == nil {
 				continue
@@ -222,21 +336,144 @@ func (t *Task) sharedRedactor() *strings.Replacer {
 			}
 		}
 	}
-	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
-	var pairs []string
+	return values
+}
+
+func (t *Task) secureScalarSet() map[string]struct{} {
+	values := t.secureValues()
+	set := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		set[value] = struct{}{}
+	}
+	return set
+}
+
+func (t *Task) sharedRedactor() *strings.Replacer {
+	values := t.secureValues()
+	const placeholder = "[redacted]"
+	seen := map[string]struct{}{placeholder: {}}
+	forms := []string{placeholder}
 	for _, value := range values {
 		encoded := resultJSON(value)
-		for _, form := range []string{value, encoded[1 : len(encoded)-1], url.QueryEscape(value), url.PathEscape(value),
-			base64.StdEncoding.EncodeToString([]byte(value)), base64.RawURLEncoding.EncodeToString([]byte(value))} {
-			pairs = append(pairs, form, "[redacted]")
+		for _, form := range []string{
+			value,
+			encoded[1 : len(encoded)-1],
+			url.QueryEscape(value),
+			url.PathEscape(value),
+			base64.StdEncoding.EncodeToString([]byte(value)),
+			base64.RawStdEncoding.EncodeToString([]byte(value)),
+			base64.URLEncoding.EncodeToString([]byte(value)),
+			base64.RawURLEncoding.EncodeToString([]byte(value)),
+		} {
+			if form == "" {
+				continue
+			}
+			if _, exists := seen[form]; exists {
+				continue
+			}
+			seen[form] = struct{}{}
+			forms = append(forms, form)
 		}
 	}
+	sort.Slice(forms, func(i, j int) bool {
+		if len(forms[i]) != len(forms[j]) {
+			return len(forms[i]) > len(forms[j])
+		}
+		return forms[i] < forms[j]
+	})
+	pairs := make([]string, 0, len(forms)*2)
+	for _, form := range forms {
+		pairs = append(pairs, form, placeholder)
+	}
 	return strings.NewReplacer(pairs...)
+}
+
+func formatExtractedSecret(value any) string {
+	if s, ok := formatScalarNumber(value); ok {
+		return s
+	}
+	if s, ok := value.(string); ok {
+		return s
+	}
+	return resultJSON(value)
+}
+
+func formatScalarNumber(value any) (string, bool) {
+	switch v := value.(type) {
+	case json.Number:
+		return v.String(), true
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64), true
+	case float32:
+		return strconv.FormatFloat(float64(v), 'f', -1, 32), true
+	case int:
+		return strconv.Itoa(v), true
+	case int64:
+		return strconv.FormatInt(v, 10), true
+	case int32:
+		return strconv.FormatInt(int64(v), 10), true
+	case uint:
+		return strconv.FormatUint(uint64(v), 10), true
+	case uint64:
+		return strconv.FormatUint(v, 10), true
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10), true
+	default:
+		return "", false
+	}
+}
+
+func scrubVars(vars Vars, scrub *strings.Replacer, scalarSecrets map[string]struct{}) Vars {
+	if vars == nil {
+		return nil
+	}
+	out := make(Vars, len(vars))
+	for key, value := range vars {
+		out[scrub.Replace(key)] = scrubAnyValue(value, scrub, scalarSecrets)
+	}
+	return out
+}
+
+func scrubAnyValue(value any, scrub *strings.Replacer, scalarSecrets map[string]struct{}) any {
+	if s, ok := formatScalarNumber(value); ok {
+		if _, match := scalarSecrets[s]; match {
+			return "[redacted]"
+		}
+		return value
+	}
+	switch v := value.(type) {
+	case string:
+		return scrub.Replace(v)
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = scrubAnyValue(item, scrub, scalarSecrets)
+		}
+		return out
+	case []string:
+		out := make([]string, len(v))
+		for i, item := range v {
+			out[i] = scrub.Replace(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[scrub.Replace(key)] = scrubAnyValue(item, scrub, scalarSecrets)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // Decode structured fields before redaction to preserve numeric measurements,
 // JSON keys, and the precision of timestamps.
 func scrubResultJSON(text string, scrub *strings.Replacer) string {
+	return scrubResultJSONWithMode(text, scrub, true, false)
+}
+
+func scrubResultJSONWithMode(text string, scrub *strings.Replacer, strictShared, preserveDNSEnums bool) string {
 	if !json.Valid([]byte(text)) {
 		return scrub.Replace(text)
 	}
@@ -246,34 +483,46 @@ func scrubResultJSON(text string, scrub *strings.Replacer) string {
 	if decoder.Decode(&data) != nil {
 		return "[]"
 	}
-	return resultJSON(scrubResultValue(data, scrub))
+	return resultJSON(scrubResultValueWithMode(data, scrub, strictShared, preserveDNSEnums))
 }
 
-func scrubResultValue(value any, scrub *strings.Replacer) any {
+func scrubResultValueWithMode(value any, scrub *strings.Replacer, strictShared, preserveDNSEnums bool) any {
 	switch v := value.(type) {
 	case string:
 		return scrub.Replace(v)
 	case []any:
 		for i, item := range v {
-			v[i] = scrubResultValue(item, scrub)
+			v[i] = scrubResultValueWithMode(item, scrub, strictShared, preserveDNSEnums)
 		}
 	case map[string]any:
-		delete(v, "screenshot")
+		if strictShared {
+			delete(v, "screenshot")
+		}
 		if v["secure"] == true {
 			delete(v, "value")
 		}
 		for key, item := range v {
+			if preserveDNSEnums {
+				switch key {
+				case "status", "error_code", "rcode", "type", "op":
+					continue
+				}
+			}
 			switch key {
 			case "fail_reason", "message":
-				v[key] = sharedFailure
+				if strictShared {
+					v[key] = sharedFailure
+				} else {
+					v[key] = scrubResultValueWithMode(item, scrub, false, preserveDNSEnums)
+				}
 			case "dest_port", "dst_port", "port":
 				if number, ok := item.(json.Number); ok && scrub.Replace(number.String()) != number.String() {
 					delete(v, key)
 					continue
 				}
-				v[key] = scrubResultValue(item, scrub)
+				v[key] = scrubResultValueWithMode(item, scrub, strictShared, preserveDNSEnums)
 			default:
-				v[key] = scrubResultValue(item, scrub)
+				v[key] = scrubResultValueWithMode(item, scrub, strictShared, preserveDNSEnums)
 			}
 		}
 	}
