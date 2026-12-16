@@ -101,6 +101,49 @@ func (t *MultiTask) SetDisableRedirect(disabled bool) {
 	p.mu.Unlock()
 }
 
+// SetRunContext binds an optional parent context to constrain MultiTask wait
+// steps, retry backoff intervals, and child HTTP step execution.
+func (t *MultiTask) SetRunContext(ctx context.Context) {
+	p := t.ensureRuntimePolicy()
+	p.mu.Lock()
+	p.parentRunCtx = ctx
+	p.mu.Unlock()
+}
+
+func (t *MultiTask) getParentRunContext() context.Context {
+	p := t.loadRuntimePolicy()
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.parentRunCtx
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		if ctx != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+	if ctx == nil {
+		time.Sleep(d)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask) {
 	if httpTask == nil {
 		return
@@ -112,6 +155,7 @@ func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask) {
 	p.mu.RLock()
 	validator := p.resolvedIPValidator
 	disableRedirect := p.disableRedirect
+	parentRunCtx := p.parentRunCtx
 	p.mu.RUnlock()
 
 	if validator != nil {
@@ -119,6 +163,9 @@ func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask) {
 	}
 	if disableRedirect {
 		httpTask.SetDisableRedirect(true)
+	}
+	if parentRunCtx != nil {
+		httpTask.SetRunContext(parentRunCtx)
 	}
 }
 
@@ -277,7 +324,13 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		interval = time.Duration(step.Retry.Interval) * time.Millisecond
 	}
 
+	runCtx := t.getParentRunContext()
 	for runCount < maxCount {
+		if runCtx != nil {
+			if ctxErr := runCtx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
 		result = map[string]any{}
 		httpTask := &HTTPTask{}
 		task, err = NewTask(step.TaskString, httpTask)
@@ -381,7 +434,9 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		}
 
 		runCount++
-		time.Sleep(interval)
+		if sleepErr := sleepWithContext(runCtx, interval); sleepErr != nil {
+			return result, sleepErr
+		}
 	}
 
 	if err == nil {
@@ -400,9 +455,18 @@ func (t *MultiTask) run() error {
 	now := time.Now()
 	lastStep := -1     // last step which is run
 	lastHTTPStep := -1 // last step which is not wait
+	runCtx := t.getParentRunContext()
 
 	isLastStepFailed := false
 	for i, step := range t.Steps {
+		if runCtx != nil {
+			if ctxErr := runCtx.Err(); ctxErr != nil {
+				t.duration = time.Since(now)
+				t.lastStep = lastStep
+				t.lastHTTPStep = lastHTTPStep
+				return ctxErr
+			}
+		}
 		step.result = map[string]interface{}{
 			"type":          step.Type,
 			"allow_failure": step.AllowFailure,
@@ -435,6 +499,12 @@ func (t *MultiTask) run() error {
 				for k, v := range result {
 					step.result[k] = v
 				}
+				if runCtx != nil && runCtx.Err() != nil {
+					t.duration = time.Since(now)
+					t.lastStep = lastStep
+					t.lastHTTPStep = lastHTTPStep
+					return runCtx.Err()
+				}
 				if err != nil {
 					if reason, _ := result["fail_reason"].(string); !isDestinationFailure(reason) || len(t.globalVars) == 0 {
 						step.result["fail_reason"] = fmt.Sprintf("run task failed: %s", err.Error())
@@ -454,7 +524,12 @@ func (t *MultiTask) run() error {
 		case stepTypeWait:
 			step.result["value"] = step.Value
 			if !isLastStepFailed {
-				time.Sleep(time.Duration(step.Value) * time.Second)
+				if sleepErr := sleepWithContext(runCtx, time.Duration(step.Value)*time.Second); sleepErr != nil {
+					t.duration = time.Since(now)
+					t.lastStep = lastStep
+					t.lastHTTPStep = lastHTTPStep
+					return sleepErr
+				}
 			}
 		default:
 			return errors.New("step type should be wait or http")
