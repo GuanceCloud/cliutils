@@ -6,8 +6,10 @@
 package dialtesting
 
 import (
+	"context"
 	"math"
 	"net"
+	"reflect"
 	"runtime"
 	"time"
 )
@@ -21,7 +23,44 @@ const (
 var (
 	lookupIP        = net.LookupIP
 	runTracerouteIP = TracerouteIP
+
+	defaultLookupIPPtr        = reflect.ValueOf(net.LookupIP).Pointer()
+	defaultRunTracerouteIPPtr = reflect.ValueOf(TracerouteIP).Pointer()
 )
+
+func lookupIPContext(ctx context.Context, host string) ([]net.IP, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if reflect.ValueOf(lookupIP).Pointer() != defaultLookupIPPtr {
+		return lookupIP(host)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		ips = append(ips, addr.IP)
+	}
+	return ips, nil
+}
+
+func runTracerouteIPContext(ctx context.Context, ip string, opt *TracerouteOption) ([]*Route, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if reflect.ValueOf(runTracerouteIP).Pointer() != defaultRunTracerouteIPPtr {
+		return runTracerouteIP(ip, opt)
+	}
+	return TracerouteIPContext(ctx, ip, opt)
+}
 
 // TracerouteOption represent traceroute option.
 type TracerouteOption struct {

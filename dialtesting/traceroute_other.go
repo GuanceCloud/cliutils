@@ -9,6 +9,7 @@
 package dialtesting
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
@@ -81,7 +82,11 @@ func (t *Traceroute) getRandomID() uint32 {
 }
 
 func (t *Traceroute) resolveHostIP() (net.IP, error) {
-	ips, err := lookupIP(t.Host)
+	return t.resolveHostIPContext(context.Background())
+}
+
+func (t *Traceroute) resolveHostIPContext(ctx context.Context) (net.IP, error) {
+	ips, err := lookupIPContext(ctx, t.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -94,49 +99,86 @@ func (t *Traceroute) resolveHostIP() (net.IP, error) {
 }
 
 func (t *Traceroute) Run() error {
-	var runError error
-	ip, err := t.resolveHostIP()
+	return t.RunContext(context.Background())
+}
+
+func (t *Traceroute) RunContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ip, err := t.resolveHostIPContext(ctx)
 	if err != nil {
 		return err
 	}
 
 	t.init()
 
+	var (
+		runErrMu sync.Mutex
+		runError error
+	)
+	setRunError := func(err error) {
+		if err == nil {
+			return
+		}
+		runErrMu.Lock()
+		if runError == nil {
+			runError = err
+		}
+		runErrMu.Unlock()
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		if err := t.startTrace(ip); err != nil {
-			runError = fmt.Errorf("start trace error: %w", err)
+		if err := t.startTrace(ctx, ip); err != nil {
+			setRunError(fmt.Errorf("start trace error: %w", err))
 		}
 	}()
 
 	go func() {
 		defer wg.Done()
-		if err := t.listenICMP(); err != nil {
-			runError = fmt.Errorf("listen icmp error: %w", err)
+		if err := t.listenICMP(ctx); err != nil {
+			setRunError(fmt.Errorf("listen icmp error: %w", err))
 		}
 	}()
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return runError
 }
 
-func (t *Traceroute) startTrace(ip net.IP) error {
+func (t *Traceroute) startTrace(ctx context.Context, ip net.IP) error {
 	var icmpResponse *Response
 
 	defer close(t.stopCh)
 
 	for i := 1; i <= t.Hops; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		isReply := false
 		routeItems := []*RouteItem{}
 		responseTimes := []float64{}
 		var minCost, maxCost time.Duration
 		var failed int
 		for j := 0; j < t.Retry; j++ {
-			if err := t.sendICMP(ip, i); err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			icmpResponse = <-t.response
+			if err := t.sendICMP(ctx, ip, i); err != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case icmpResponse = <-t.response:
+			}
 			routeItem := &RouteItem{
 				IP:           icmpResponse.From.String(),
 				ResponseTime: float64(icmpResponse.ResponseTime.Microseconds()),
@@ -188,90 +230,142 @@ func (t *Traceroute) startTrace(ip net.IP) error {
 	return nil
 }
 
-func (t *Traceroute) dealPacket() {
+func (t *Traceroute) dealPacket(ctx context.Context) {
 	for {
 		select {
 		case <-t.stopCh:
 			return
+		case <-ctx.Done():
+			return
 		case packet, ok := <-t.packetCh:
-			if ok {
-				for {
-					p := <-t.receivePacketsCh
-					if p.packetRecvTime.Sub(packet.startTime) > t.Timeout {
-						t.response <- &Response{fail: true}
-						break
+			if !ok {
+				return
+			}
+			for {
+				var p *receivePacket
+				select {
+				case <-t.stopCh:
+					return
+				case <-ctx.Done():
+					return
+				case p = <-t.receivePacketsCh:
+				}
+				if p.packetRecvTime.Sub(packet.startTime) > t.Timeout {
+					select {
+					case t.response <- &Response{fail: true}:
+					case <-t.stopCh:
+						return
+					case <-ctx.Done():
+						return
 					}
-					if p.from == nil || p.from.IP == nil || len(p.buf) == 0 {
-						continue
-					}
-					msg, err := icmp.ParseMessage(1, p.buf)
-					if err != nil {
-						continue
-					}
-
-					if msg.Type == ipv4.ICMPTypeEchoReply {
-						echo := msg.Body.(*icmp.Echo)
-
-						if echo.ID != packet.ID {
-							continue
-						}
-					} else {
-						icmpData := t.getReplyData(msg)
-						if len(icmpData) < ipv4.HeaderLen {
-							continue
-						}
-
-						var packetID int
-
-						func() {
-							switch icmpData[0] >> 4 {
-							case ipv4.Version:
-								header, err := ipv4.ParseHeader(icmpData)
-								if err != nil {
-									return
-								}
-								packetID = header.ID
-							case ipv6.Version:
-								header, err := ipv6.ParseHeader(icmpData)
-								if err != nil {
-									return
-								}
-
-								packetID = header.FlowLabel
-							}
-						}()
-						if packetID != packet.ID {
-							continue
-						}
-					}
-
-					t.response <- &Response{From: p.from.IP, ResponseTime: p.packetRecvTime.Sub(packet.startTime)}
 					break
 				}
+				if p.from == nil || p.from.IP == nil || len(p.buf) == 0 {
+					continue
+				}
+				msg, err := icmp.ParseMessage(1, p.buf)
+				if err != nil {
+					continue
+				}
+
+				if msg.Type == ipv4.ICMPTypeEchoReply {
+					echo := msg.Body.(*icmp.Echo)
+
+					if echo.ID != packet.ID {
+						continue
+					}
+				} else {
+					icmpData := t.getReplyData(msg)
+					if len(icmpData) < ipv4.HeaderLen {
+						continue
+					}
+
+					var packetID int
+
+					func() {
+						switch icmpData[0] >> 4 {
+						case ipv4.Version:
+							header, err := ipv4.ParseHeader(icmpData)
+							if err != nil {
+								return
+							}
+							packetID = header.ID
+						case ipv6.Version:
+							header, err := ipv6.ParseHeader(icmpData)
+							if err != nil {
+								return
+							}
+
+							packetID = header.FlowLabel
+						}
+					}()
+					if packetID != packet.ID {
+						continue
+					}
+				}
+
+				select {
+				case t.response <- &Response{From: p.from.IP, ResponseTime: p.packetRecvTime.Sub(packet.startTime)}:
+				case <-t.stopCh:
+					return
+				case <-ctx.Done():
+					return
+				}
+				break
 			}
 		}
 	}
 }
 
-func (t *Traceroute) listenICMP() error {
+func (t *Traceroute) listenICMP(ctx context.Context) error {
 	var addr *net.IPAddr
 	conn, err := net.ListenIP("ip4:icmp", addr)
 	if err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := conn.Close(); err != nil {
-			_ = err // pass
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() {
+			if err := conn.Close(); err != nil {
+				_ = err // pass
+			}
+		})
+	}
+	defer closeConn()
+
+	doneListen := make(chan struct{})
+	var closeWG sync.WaitGroup
+	closeWG.Add(1)
+	go func() {
+		defer closeWG.Done()
+		select {
+		case <-ctx.Done():
+			closeConn()
+		case <-t.stopCh:
+			closeConn()
+		case <-doneListen:
 		}
 	}()
+	defer func() {
+		close(doneListen)
+		closeWG.Wait()
+	}()
 
-	go t.dealPacket()
+	var dealWG sync.WaitGroup
+	dealWG.Add(1)
+	go func() {
+		defer dealWG.Done()
+		t.dealPacket(ctx)
+	}()
+	defer dealWG.Wait()
 
 	for {
 		select {
 		case <-t.stopCh:
 			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		default:
 		}
 
@@ -281,14 +375,30 @@ func (t *Traceroute) listenICMP() error {
 		if t.Timeout > 0 && t.Timeout < 10*time.Second { // max 10s
 			deadLine = time.Now().Add(t.Timeout)
 		}
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadLine) {
+			deadLine = ctxDeadline
+		}
 
 		_ = conn.SetDeadline(deadLine)
 
 		n, from, _ := conn.ReadFromIP(buf)
-		t.receivePacketsCh <- &receivePacket{
+		select {
+		case <-t.stopCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		select {
+		case t.receivePacketsCh <- &receivePacket{
 			from:           from,
 			packetRecvTime: time.Now(),
 			buf:            buf[:n],
+		}:
+		case <-t.stopCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 }
@@ -306,7 +416,10 @@ func (t *Traceroute) getReplyData(msg *icmp.Message) []byte {
 	return nil
 }
 
-func (t *Traceroute) sendICMP(ip net.IP, ttl int) error {
+func (t *Traceroute) sendICMP(ctx context.Context, ip net.IP, ttl int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if ip.To4() == nil {
 		return fmt.Errorf("support ip version 4 only")
 	}
@@ -368,7 +481,13 @@ func (t *Traceroute) sendICMP(ip net.IP, ttl int) error {
 		return err
 	}
 
-	t.packetCh <- &Packet{ID: echoBody.ID, Dst: ipHeader.Dst, startTime: time.Now()}
+	select {
+	case t.packetCh <- &Packet{ID: echoBody.ID, Dst: ipHeader.Dst, startTime: time.Now()}:
+	case <-t.stopCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	_, err = conn.WriteToIP(buf, &net.IPAddr{IP: dst})
 	if err != nil {
@@ -379,6 +498,16 @@ func (t *Traceroute) sendICMP(ip net.IP, ttl int) error {
 }
 
 func TracerouteIP(ip string, opt *TracerouteOption) (routes []*Route, err error) {
+	return TracerouteIPContext(context.Background(), ip, opt)
+}
+
+func TracerouteIPContext(ctx context.Context, ip string, opt *TracerouteOption) (routes []*Route, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	defaultTimeout := 500 * time.Millisecond
 	if opt == nil {
 		opt = &TracerouteOption{
@@ -401,12 +530,12 @@ func TracerouteIP(ip string, opt *TracerouteOption) (routes []*Route, err error)
 		Timeout: opt.timeout,
 	}
 
-	err = traceroute.Run()
+	err = traceroute.RunContext(ctx)
 	if err != nil {
-		return
+		return nil, err
 	}
 
 	routes = traceroute.routes
 
-	return routes, err
+	return routes, nil
 }

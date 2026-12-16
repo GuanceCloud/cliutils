@@ -503,7 +503,7 @@ func (t *TCPTask) runWithNetworkContext(runCtx, ctx context.Context,
 	}
 
 	if t.EnableTraceroute && runCtx.Err() == nil {
-		routes, err := runTracerouteIP(hostIP.String(), t.TracerouteConfig)
+		routes, err := runTracerouteIPContext(runCtx, hostIP.String(), t.TracerouteConfig)
 		if err != nil {
 			t.tracerouteError = err.Error()
 		} else {

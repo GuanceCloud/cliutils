@@ -247,3 +247,14 @@ func TestICMPTaskSetRunContextCancelsSemaphoreWait(t *testing.T) {
 	<-ctx.Done()
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 }
+
+func TestTracerouteContextHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := TracerouteIPContext(ctx, "127.0.0.1", &TracerouteOption{Hops: 2, Retry: 1, Timeout: "1s"})
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, err = lookupIPContext(ctx, "localhost")
+	require.ErrorIs(t, err, context.Canceled)
+}

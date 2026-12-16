@@ -7,7 +7,18 @@
 
 package dialtesting
 
+import "context"
+
 // TODO.
 func TracerouteIP(ip string, opt *TracerouteOption) (routes []*Route, err error) {
+	return TracerouteIPContext(context.Background(), ip, opt)
+}
+
+func TracerouteIPContext(ctx context.Context, ip string, opt *TracerouteOption) (routes []*Route, err error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	return []*Route{}, nil
 }

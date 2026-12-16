@@ -354,7 +354,7 @@ func (t *ICMPTask) run() error {
 	if t.EnableTraceroute && baseCtx.Err() == nil {
 		hostIP := net.ParseIP(t.Host)
 		if hostIP == nil {
-			if ips, err := lookupIP(t.Host); err != nil {
+			if ips, err := lookupIPContext(baseCtx, t.Host); err != nil {
 				t.reqError = err.Error()
 				return nil
 			} else {
@@ -367,7 +367,7 @@ func (t *ICMPTask) run() error {
 				}
 			}
 		}
-		routes, err := runTracerouteIP(hostIP.String(), t.TracerouteConfig)
+		routes, err := runTracerouteIPContext(baseCtx, hostIP.String(), t.TracerouteConfig)
 		if err != nil {
 			t.reqError = err.Error()
 		} else {
