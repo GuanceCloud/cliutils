@@ -416,9 +416,9 @@ func (t *WebsocketTask) getMessage(ctx context.Context, c *websocket.Conn) {
 			}
 		}
 		stopCancel := context.AfterFunc(ctx, func() {
-			now := time.Now()
-			_ = c.SetReadDeadline(now)
-			_ = c.SetWriteDeadline(now)
+			if uc := c.UnderlyingConn(); uc != nil {
+				_ = uc.SetDeadline(time.Now())
+			}
 		})
 		defer stopCancel()
 	}

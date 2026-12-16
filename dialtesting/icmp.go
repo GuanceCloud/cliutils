@@ -472,10 +472,6 @@ func getICMPSequence() uint16 {
 	return icmpSequence
 }
 
-func doPing(timeout time.Duration, target string) (rtt time.Duration, received bool, err error) {
-	return doPingContext(context.Background(), timeout, target)
-}
-
 func doPingContext(parentCtx context.Context, timeout time.Duration, target string) (rtt time.Duration, received bool, err error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -699,10 +695,6 @@ func normalizeICMPRTT(rtt time.Duration) time.Duration {
 }
 
 // Returns the IP for the ipproto and lookup time.
-func chooseProtocol(timeout time.Duration, ipproto string, fallbackIPProtocol bool, target string) (ip *net.IPAddr, lookupTime float64, err error) {
-	return chooseProtocolContext(context.Background(), timeout, ipproto, fallbackIPProtocol, target)
-}
-
 func chooseProtocolContext(parentCtx context.Context, timeout time.Duration, ipproto string, fallbackIPProtocol bool, target string) (ip *net.IPAddr, lookupTime float64, err error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -775,10 +767,6 @@ type pingStat struct {
 	AvgRtt,
 	MaxRtt,
 	StdDevRtt time.Duration
-}
-
-func pingTarget(target string, count int, interval, timeout time.Duration) (stat *pingStat, err error) {
-	return pingTargetContext(context.Background(), target, count, interval, timeout)
 }
 
 func pingTargetContext(ctx context.Context, target string, count int, interval, timeout time.Duration) (stat *pingStat, err error) {
