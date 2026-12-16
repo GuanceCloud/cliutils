@@ -351,7 +351,15 @@ func (t *TCPTask) clear() {
 
 func (t *TCPTask) run() error {
 	var d net.Dialer
-	runCtx, cancelRun := context.WithCancel(context.Background())
+	baseCtx := t.getParentRunContext()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		t.reqError = err.Error()
+		return nil
+	}
+	runCtx, cancelRun := context.WithCancel(baseCtx)
 	defer cancelRun()
 	if t.sharedTimeout {
 		t.cancelMu.Lock()
@@ -395,7 +403,7 @@ func (t *TCPTask) runWithNetwork(ctx context.Context,
 		start := time.Now()
 		var ips []net.IP
 		var err error
-		if t.sharedTimeout {
+		if t.sharedTimeout || t.getParentRunContext() != nil {
 			ips, err = resolve(ctx, "ip", t.Host)
 		} else {
 			// Preserve the resolver and timing semantics of tasks without connection assertions.
@@ -450,7 +458,16 @@ func (t *TCPTask) runWithNetwork(ctx context.Context,
 	} else {
 		t.connectionStatus = "established"
 		if t.Message != "" { // send message and get response
-			if err := conn.SetDeadline(time.Now().Add(defaultTCPTimeout)); err != nil {
+			msgDeadline := time.Now().Add(defaultTCPTimeout)
+			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(msgDeadline) {
+				msgDeadline = ctxDeadline
+			}
+			stopMsgCancel := context.AfterFunc(ctx, func() {
+				_ = conn.SetDeadline(time.Now())
+			})
+			if err := ctx.Err(); err != nil {
+				t.messageError = err.Error()
+			} else if err := conn.SetDeadline(msgDeadline); err != nil {
 				t.messageError = err.Error()
 			} else if _, err := conn.Write([]byte(t.Message)); err != nil {
 				t.messageError = err.Error()
@@ -463,12 +480,13 @@ func (t *TCPTask) runWithNetwork(ctx context.Context,
 					t.messageAvailable = true
 				}
 			}
+			stopMsgCancel()
 		}
 
 		_ = conn.Close() //nolint:errcheck
 	}
 
-	if t.EnableTraceroute {
+	if t.EnableTraceroute && ctx.Err() == nil {
 		routes, err := runTracerouteIP(hostIP.String(), t.TracerouteConfig)
 		if err != nil {
 			t.tracerouteError = err.Error()

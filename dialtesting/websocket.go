@@ -309,7 +309,16 @@ func (t *WebsocketTask) extractCertificateInfo(conn net.Conn) {
 }
 
 func (t *WebsocketTask) run() error {
-	ctx, cancel := context.WithTimeout(context.Background(), t.timeout)
+	baseCtx := t.getParentRunContext()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		t.reqError = err.Error()
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(baseCtx, t.timeout)
 	defer cancel()
 
 	hostIP := net.ParseIP(t.hostname)
@@ -317,20 +326,18 @@ func (t *WebsocketTask) run() error {
 
 	if hostIP == nil { // host name
 		start := time.Now()
-		ips, err := net.LookupIP(t.hostname)
+		var (
+			ips []net.IP
+			err error
+		)
+		if t.getParentRunContext() != nil {
+			ips, err = net.DefaultResolver.LookupIP(ctx, "ip", t.hostname)
+		} else {
+			ips, err = net.LookupIP(t.hostname)
+		}
 		if err != nil {
 			t.reqError = err.Error()
 			return nil
-		} else {
-			if len(ips) == 0 {
-				err := fmt.Errorf("invalid host: %s, found no ip record", t.hostname)
-				t.reqError = err.Error()
-				return nil
-			} else {
-				t.reqDNSCost = time.Since(start)
-				hostIP = ips[0] // TODO: support mutiple ip for one host
-				dialTarget = net.JoinHostPort(hostIP.String(), t.parsedURL.Port())
-			}
 		}
 		if len(ips) == 0 {
 			err := fmt.Errorf("invalid host: %s, found no ip record", t.hostname)
@@ -338,8 +345,8 @@ func (t *WebsocketTask) run() error {
 			return nil
 		}
 		t.reqDNSCost = time.Since(start)
-		// nolint
-		hostIP = ips[0] // TODO: support mutiple ip for one host
+		hostIP = ips[0]
+		dialTarget = net.JoinHostPort(hostIP.String(), t.parsedURL.Port())
 	}
 
 	header := t.getHeader()
@@ -388,11 +395,34 @@ func (t *WebsocketTask) run() error {
 		}
 	}
 
-	t.getMessage(c)
+	t.getMessage(ctx, c)
 	return nil
 }
 
-func (t *WebsocketTask) getMessage(c *websocket.Conn) {
+func (t *WebsocketTask) getMessage(ctx context.Context, c *websocket.Conn) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			t.reqError = err.Error()
+			return
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := c.SetWriteDeadline(deadline); err != nil {
+				t.reqError = err.Error()
+				return
+			}
+			if err := c.SetReadDeadline(deadline); err != nil {
+				t.reqError = err.Error()
+				return
+			}
+		}
+		stopCancel := context.AfterFunc(ctx, func() {
+			now := time.Now()
+			_ = c.SetReadDeadline(now)
+			_ = c.SetWriteDeadline(now)
+		})
+		defer stopCancel()
+	}
+
 	err := c.WriteMessage(websocket.TextMessage, []byte(t.Message))
 	if err != nil {
 		t.reqError = err.Error()

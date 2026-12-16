@@ -275,8 +275,17 @@ func (t *SSLTask) clear() {
 }
 
 func (t *SSLTask) run() error {
+	baseCtx := t.getParentRunContext()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		t.reqError = err.Error()
+		return nil
+	}
+
 	d := net.Dialer{Timeout: t.timeout}
-	ctx, cancel := context.WithTimeout(context.Background(), t.timeout)
+	ctx, cancel := context.WithTimeout(baseCtx, t.timeout)
 	defer cancel()
 
 	addr := net.JoinHostPort(t.Host, t.Port)

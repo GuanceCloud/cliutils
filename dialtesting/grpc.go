@@ -575,7 +575,15 @@ func (t *GRPCTask) run() error {
 	}
 
 	// Create connection (new connection for each run())
-	ctx, cancel := context.WithTimeout(context.Background(), t.timeout)
+	baseCtx := t.getParentRunContext()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		t.reqError = err.Error()
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, t.timeout)
 	defer cancel()
 
 	dialOpts := []grpc.DialOption{

@@ -316,6 +316,15 @@ func (t *ICMPTask) clear() {
 }
 
 func (t *ICMPTask) run() error {
+	baseCtx := t.getParentRunContext()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		t.reqError = err.Error()
+		return nil
+	}
+
 	count := 3
 
 	if t.PacketCount > 0 {
@@ -323,7 +332,7 @@ func (t *ICMPTask) run() error {
 	}
 
 	interval := 3 * time.Second
-	if stats, err := pingTarget(t.Host, count, interval, t.timeout); err != nil {
+	if stats, err := pingTargetContext(baseCtx, t.Host, count, interval, t.timeout); err != nil {
 		t.reqError = err.Error()
 	} else {
 		t.packetLossPercent = stats.PacketLoss
@@ -335,7 +344,7 @@ func (t *ICMPTask) run() error {
 		t.stdRoundTripTime = t.round(float64(stats.StdDevRtt.Nanoseconds())/1e3, 3)
 	}
 
-	if t.EnableTraceroute {
+	if t.EnableTraceroute && baseCtx.Err() == nil {
 		hostIP := net.ParseIP(t.Host)
 		if hostIP == nil {
 			if ips, err := lookupIP(t.Host); err != nil {
@@ -464,15 +473,29 @@ func getICMPSequence() uint16 {
 }
 
 func doPing(timeout time.Duration, target string) (rtt time.Duration, received bool, err error) {
+	return doPingContext(context.Background(), timeout, target)
+}
+
+func doPingContext(parentCtx context.Context, timeout time.Duration, target string) (rtt time.Duration, received bool, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return 0, false, err
+	}
+
 	// limit icmp concurrent
 	isReturnCh := false
 	if ICMPConcurrentCh != nil {
-		waitCtx, waitCancel := context.WithTimeout(context.Background(), timeout)
+		waitCtx, waitCancel := context.WithTimeout(parentCtx, timeout)
 		defer waitCancel()
 		select {
 		case ICMPConcurrentCh <- struct{}{}:
 			isReturnCh = true
 		case <-waitCtx.Done():
+			if parentCtx.Err() != nil {
+				return 0, false, parentCtx.Err()
+			}
 			logger.Errorf("exceed max icmp concurrent %d", len(ICMPConcurrentCh))
 			return 0, false, nil
 		}
@@ -499,7 +522,7 @@ func doPing(timeout time.Duration, target string) (rtt time.Duration, received b
 		wb          []byte
 	)
 	{
-		dstIPAddr, _, err = chooseProtocol(timeout, "ip4", true, target)
+		dstIPAddr, _, err = chooseProtocolContext(parentCtx, timeout, "ip4", true, target)
 		if err != nil {
 			return 0, false, fmt.Errorf("error resolving address: %w", err)
 		}
@@ -607,10 +630,17 @@ func doPing(timeout time.Duration, target string) (rtt time.Duration, received b
 
 		rb = make([]byte, 65536)
 		deadline := time.Now().Add(timeout)
+		if ctxDeadline, ok := parentCtx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
 		err = icmpConn.SetReadDeadline(deadline)
 		if err != nil {
 			return 0, false, fmt.Errorf("error setting socket deadline: %w", err)
 		}
+		stopCancel := context.AfterFunc(parentCtx, func() {
+			_ = icmpConn.SetReadDeadline(time.Now())
+		})
+		defer stopCancel()
 	}
 
 	for {
@@ -623,6 +653,9 @@ func doPing(timeout time.Duration, target string) (rtt time.Duration, received b
 			n, _, peer, err = icmpConn.IPv4PacketConn().ReadFrom(rb)
 		}
 		if err != nil {
+			if parentCtx.Err() != nil {
+				return 0, false, parentCtx.Err()
+			}
 			if nerr, ok := err.(net.Error); ok && nerr.Timeout() { // nolint: errorlint
 				return 0, false, nil
 			}
@@ -667,6 +700,13 @@ func normalizeICMPRTT(rtt time.Duration) time.Duration {
 
 // Returns the IP for the ipproto and lookup time.
 func chooseProtocol(timeout time.Duration, ipproto string, fallbackIPProtocol bool, target string) (ip *net.IPAddr, lookupTime float64, err error) {
+	return chooseProtocolContext(context.Background(), timeout, ipproto, fallbackIPProtocol, target)
+}
+
+func chooseProtocolContext(parentCtx context.Context, timeout time.Duration, ipproto string, fallbackIPProtocol bool, target string) (ip *net.IPAddr, lookupTime float64, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if ipproto == "ip6" || ipproto == "" {
 		ipproto = "ip6"
 	} else {
@@ -680,7 +720,7 @@ func chooseProtocol(timeout time.Duration, ipproto string, fallbackIPProtocol bo
 	}()
 
 	resolver := &net.Resolver{}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 	if !fallbackIPProtocol {
 		ips, err := resolver.LookupIP(ctx, ipproto, target)
@@ -738,6 +778,13 @@ type pingStat struct {
 }
 
 func pingTarget(target string, count int, interval, timeout time.Duration) (stat *pingStat, err error) {
+	return pingTargetContext(context.Background(), target, count, interval, timeout)
+}
+
+func pingTargetContext(ctx context.Context, target string, count int, interval, timeout time.Duration) (stat *pingStat, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if count <= 0 {
 		count = 3
 	}
@@ -752,8 +799,11 @@ func pingTarget(target string, count int, interval, timeout time.Duration) (stat
 
 	rtts := []time.Duration{}
 	for i := 0; i < count; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		err = func() error {
-			rtt, received, err := doPing(timeout, target)
+			rtt, received, err := doPingContext(ctx, timeout, target)
 			if err != nil {
 				return fmt.Errorf("ping failed: %w", err)
 			}
@@ -770,7 +820,11 @@ func pingTarget(target string, count int, interval, timeout time.Duration) (stat
 		if err != nil {
 			return nil, err
 		}
-		time.Sleep(interval)
+		if i+1 < count {
+			if err := sleepWithContext(ctx, interval); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	pktCount := time.Duration(len(rtts))
