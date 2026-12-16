@@ -235,7 +235,7 @@ func TestInlineSecureHTTPExpectedSecretAndPostScriptRedacted(t *testing.T) {
 	failReason, _ := fields["fail_reason"].(string)
 	require.Contains(t, failReason, "HTTP status: expect to be `200', got `500'")
 	require.Contains(t, failReason, "response body: expect to be `{{SEC}}', got `[redacted]'")
-	require.Contains(t, failReason, "response body: shoud not be [redacted]")
+	require.Contains(t, failReason, `response body: shoud not be {"echo":"{{SEC}}","ok":"visible"}`)
 	require.Contains(t, failReason, "script failed: [redacted]")
 	require.NotContains(t, resultJSON([]any{tags, fields}), secret)
 
@@ -1014,5 +1014,64 @@ func TestInlineSecureReviewRegressions(t *testing.T) {
 		tags, fields := task.GetResults()
 		require.Equal(t, "FAIL", tags["status"])
 		require.NotContains(t, resultJSON([]any{tags, fields}), secret)
+	})
+
+	t.Run("is_not preserves raw template while redacting non-template literals", func(t *testing.T) {
+		const secret = "is-not-inline-secret-42"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if r.URL.Path == "/tmpl" {
+				_, _ = w.Write([]byte("echo-" + secret))
+				return
+			}
+			_, _ = w.Write([]byte("literal-resp"))
+		}))
+		defer server.Close()
+
+		// 1. Template operand preserves raw template without leaking secret.
+		tmplTask, err := NewTask(`{
+			"name": "is-not-template",
+			"method": "GET",
+			"url": "`+server.URL+`/tmpl",
+			"config_vars": [{"name": "SEC", "value": "`+secret+`", "secure": true}],
+			"success_when": [{"body": [{"is_not": "echo-{{SEC}}"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, tmplTask.RenderTemplateAndInit(nil))
+		require.NoError(t, tmplTask.Run())
+		tags, fields := tmplTask.GetResults()
+		require.Equal(t, "FAIL", tags["status"])
+		require.Equal(t, "response body: shoud not be echo-{{SEC}}", fields["fail_reason"])
+		require.NotContains(t, resultJSON([]any{tags, fields}), secret)
+
+		// 2. Non-template literal operand stays redacted when task has secure variable.
+		litTask, err := NewTask(`{
+			"name": "is-not-literal-secure",
+			"method": "GET",
+			"url": "`+server.URL+`/lit",
+			"config_vars": [{"name": "SEC", "value": "`+secret+`", "secure": true}],
+			"success_when": [{"body": [{"is_not": "literal-resp"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, litTask.RenderTemplateAndInit(nil))
+		require.NoError(t, litTask.Run())
+		tags, fields = litTask.GetResults()
+		require.Equal(t, "FAIL", tags["status"])
+		require.Equal(t, "response body: shoud not be [redacted]", fields["fail_reason"])
+		require.NotContains(t, resultJSON([]any{tags, fields}), secret)
+
+		// 3. Non-secure control keeps literal operand unchanged.
+		plainTask, err := NewTask(`{
+			"name": "is-not-literal-plain",
+			"method": "GET",
+			"url": "`+server.URL+`/lit",
+			"success_when": [{"body": [{"is_not": "literal-resp"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, plainTask.RenderTemplateAndInit(nil))
+		require.NoError(t, plainTask.Run())
+		tags, fields = plainTask.GetResults()
+		require.Equal(t, "FAIL", tags["status"])
+		require.Equal(t, "response body: shoud not be literal-resp", fields["fail_reason"])
 	})
 }

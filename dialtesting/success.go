@@ -55,7 +55,7 @@ func (s *SuccessOption) checkWithOptions(val, prompt string, redactExpected, red
 	if s.IsNot != "" {
 		if s.IsNot == val {
 			expected := displayExpectedOperand(s.IsNot, s.rawIsNot, redactExpected)
-			if redactActual {
+			if redactActual && (s.rawIsNot == "" || s.rawIsNot == s.IsNot) {
 				expected = "[redacted]"
 			}
 			return fmt.Errorf("%s: shoud not be %s", prompt, expected)
