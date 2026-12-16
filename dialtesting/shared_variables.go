@@ -164,15 +164,44 @@ func (t *Task) hasSecureSharedValue() bool {
 	return false
 }
 
+func (t *Task) hasSecureInlineValue() bool {
+	if t == nil {
+		return false
+	}
+	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars, t.runExtractedVars} {
+		for _, v := range vars {
+			if v != nil && !(v.Type == TypeVariableGlobal && v.ID != "") && v.Secure && v.Value != "" {
+				return true
+			}
+		}
+	}
+	if multi, ok := t.child.(*MultiTask); ok && len(multi.stepSecureInlineVars()) > 0 {
+		return true
+	}
+	return false
+}
+
+func (t *Task) hasSecureValue() bool {
+	return t.hasSecureSharedValue() || t.hasSecureInlineValue()
+}
+
 func (t *Task) safeSharedError(err error) error {
-	if err == nil || !t.hasSecureSharedValue() {
-		return err
+	if err == nil {
+		return nil
 	}
-	if safe := safeSharedFailure(err.Error()); safe != sharedFailure {
-		return errors.New(safe)
+	if t.hasSecureSharedValue() {
+		if safe := safeSharedFailure(err.Error()); safe != sharedFailure {
+			return errors.New(safe)
+		}
+		// Template and protocol errors may contain a rendered URI or request.
+		return fmt.Errorf("invalid %s configuration or execution failed with a secure shared variable", t.Class())
 	}
-	// Template and protocol errors may contain a rendered URI or request.
-	return fmt.Errorf("invalid %s configuration or execution failed with a secure shared variable", t.Class())
+	if t.hasSecureInlineValue() {
+		if redacted := t.sharedRedactor().Replace(err.Error()); redacted != err.Error() {
+			return errors.New(redacted)
+		}
+	}
+	return err
 }
 
 func isDestinationFailure(message string) bool {

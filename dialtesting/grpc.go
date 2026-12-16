@@ -644,7 +644,11 @@ func (t *GRPCTask) run() error {
 
 	// run post script if provided
 	if t.PostScript != "" {
-		result, err := postScriptDoGRPC(t.PostScript, t.result)
+		var scrub *strings.Replacer
+		if t.hasSecureValue() {
+			scrub = t.sharedRedactor()
+		}
+		result, err := postScriptDoGRPCWithScrub(t.PostScript, t.result, scrub)
 		if err != nil {
 			t.reqError = err.Error()
 			return nil
@@ -705,7 +709,7 @@ func (t *GRPCTask) checkResult() ([]string, bool) {
 			if v == nil {
 				continue
 			}
-			if err := v.check(string(t.result), "response body"); err != nil {
+			if err := v.checkWithRedact(string(t.result), "response body", t.hasSecureValue()); err != nil {
 				reasons = append(reasons, err.Error())
 			} else {
 				succFlag = true

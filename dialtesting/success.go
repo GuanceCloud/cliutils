@@ -26,47 +26,74 @@ type SuccessOption struct {
 
 	Contains    string `json:"contains,omitempty"`
 	NotContains string `json:"not_contains,omitempty"`
+
+	rawIs, rawIsNot              string
+	rawMatchRegex, rawNotMatchRe string
+	rawContains, rawNotContains  string
 }
 
 func (s *SuccessOption) check(val, prompt string) error {
+	return s.checkWithOptions(val, prompt, false, false)
+}
+
+func (s *SuccessOption) checkWithRedact(val, prompt string, redactActual bool) error {
+	return s.checkWithOptions(val, prompt, redactActual, redactActual)
+}
+
+func (s *SuccessOption) checkWithOptions(val, prompt string, redactExpected, redactActual bool) error {
+	displayVal := val
+	if redactActual {
+		displayVal = "[redacted]"
+	}
 	if s.Is != "" {
 		if s.Is != val {
-			return fmt.Errorf("%s: expect to be `%s', got `%s'", prompt, s.Is, val)
+			return fmt.Errorf("%s: expect to be `%s', got `%s'", prompt, displayExpectedOperand(s.Is, s.rawIs, redactExpected), displayVal)
 		}
 		return nil
 	}
 
 	if s.IsNot != "" {
 		if s.IsNot == val {
-			return fmt.Errorf("%s: shoud not be %s", prompt, s.IsNot)
+			expected := displayExpectedOperand(s.IsNot, s.rawIsNot, redactExpected)
+			if redactActual {
+				expected = "[redacted]"
+			}
+			return fmt.Errorf("%s: shoud not be %s", prompt, expected)
 		}
 		return nil
 	}
 
 	if s.matchRe != nil {
 		if !s.matchRe.MatchString(val) {
-			return fmt.Errorf("%s: regex `%s` match `%s' failed", prompt, s.MatchRegex, val)
+			return fmt.Errorf("%s: regex `%s` match `%s' failed", prompt, displayExpectedOperand(s.MatchRegex, s.rawMatchRegex, redactExpected), displayVal)
 		}
 	}
 
 	if s.notMatchRe != nil {
 		if s.notMatchRe.MatchString(val) {
-			return fmt.Errorf("%s: regex `%s' should not match `%s'", prompt, s.NotMatchRegex, val)
+			return fmt.Errorf("%s: regex `%s' should not match `%s'", prompt, displayExpectedOperand(s.NotMatchRegex, s.rawNotMatchRe, redactExpected), displayVal)
 		}
 	}
 
 	if s.Contains != "" {
 		if !strings.Contains(val, s.Contains) {
-			return fmt.Errorf("%s: do not contains `%s', got `%s'", prompt, s.Contains, val)
+			return fmt.Errorf("%s: do not contains `%s', got `%s'", prompt, displayExpectedOperand(s.Contains, s.rawContains, redactExpected), displayVal)
 		}
 	}
 
 	if s.NotContains != "" {
 		if strings.Contains(val, s.NotContains) {
-			return fmt.Errorf("%s: should not contains `%s', got `%s'", prompt, s.NotContains, val)
+			return fmt.Errorf("%s: should not contains `%s', got `%s'", prompt, displayExpectedOperand(s.NotContains, s.rawNotContains, redactExpected), displayVal)
 		}
 	}
 	return nil
+}
+
+func displayExpectedOperand(rendered, raw string, redact bool) string {
+	if redact && raw != "" && raw != rendered {
+		return raw
+	}
+	return rendered
 }
 
 type ValueSuccess struct {

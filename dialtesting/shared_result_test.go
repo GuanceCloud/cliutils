@@ -6,12 +6,16 @@
 package dialtesting
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -139,4 +143,592 @@ func TestSharedResultKeepsMeasurements(t *testing.T) {
 	trace := `[{"port":80,"duration":80,"start":1700000000000000011,"name":"host:80"}]`
 	require.JSONEq(t, `[{"duration":80,"start":1700000000000000011,"name":"host:[redacted]"}]`,
 		scrubResultJSON(trace, task.sharedRedactor()))
+}
+
+func TestInlineSecureHTTPAssertionFailureRedactsEcho(t *testing.T) {
+	const (
+		secret   = "inline-secret-value+42/abc"
+		fragment = "inline-secret-val"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("X-Echo", string(body))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("echo=" + string(body) + " err=upstream_timeout"))
+	}))
+	defer server.Close()
+
+	raw := `{
+		"name": "inline-http",
+		"url": "` + server.URL + `",
+		"method": "POST",
+		"config_vars": [{"name": "QA_MARK", "value": "` + secret + `", "secure": true}],
+		"advance_options": {
+			"request_options": {"headers": {"X-Token": "{{QA_MARK}}"}},
+			"request_body": {"body_type": "text/plain", "body": "{{QA_MARK}}"}
+		},
+		"success_when": [{
+			"body": [{"contains": "expected-not-found"}],
+			"header": {"X-Echo": [{"is": "expected-header"}]}
+		}]
+	}`
+	task, err := NewTask(raw, &HTTPTask{})
+	require.NoError(t, err)
+	require.NoError(t, task.RenderTemplateAndInit(nil))
+	require.NoError(t, task.Run())
+
+	tags, fields := task.GetResults()
+	require.Equal(t, "FAIL", tags["status"])
+	require.JSONEq(t, `[{"name":"QA_MARK","secure":true}]`, fields["config_vars"].(string))
+	failReason, _ := fields["fail_reason"].(string)
+	require.Contains(t, failReason, "response body: do not contains `expected-not-found', got `[redacted]'")
+	require.Contains(t, failReason, "HTTP header `X-Echo': expect to be `expected-header', got `[redacted]'")
+	require.NotContains(t, failReason, fragment)
+
+	wire := resultJSON([]any{tags, fields})
+	for _, hidden := range []string{secret, url.QueryEscape(secret), base64.StdEncoding.EncodeToString([]byte(secret))} {
+		require.NotContains(t, wire, hidden)
+	}
+	var message map[string]any
+	require.NoError(t, json.Unmarshal([]byte(fields["message"].(string)), &message))
+	require.Equal(t, failReason, message["fail_reason"])
+	require.Equal(t, "{{QA_MARK}}", message["request_body"].(map[string]any)["body"])
+	require.Equal(t, "{{QA_MARK}}", message["request_header"].(map[string]any)["X-Token"])
+	// Inline secure tasks keep scrubbed response details so non-secret diagnostics remain readable.
+	require.Equal(t, "echo=[redacted] err=upstream_timeout", message["response_body"])
+
+	reasons, _ := task.CheckResult()
+	require.NotEmpty(t, reasons)
+	require.NotContains(t, strings.Join(reasons, ";"), secret)
+	require.NotContains(t, strings.Join(reasons, ";"), fragment)
+}
+
+func TestInlineSecureHTTPExpectedSecretAndPostScriptRedacted(t *testing.T) {
+	const secret = "inline-secret-script-99"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"echo":"` + secret + `","ok":"visible"}`))
+	}))
+	defer server.Close()
+
+	raw := `{
+		"name": "inline-http-script",
+		"url": "` + server.URL + `",
+		"method": "GET",
+		"config_vars": [{"name": "SEC", "value": "` + secret + `", "secure": true}],
+		"post_script": "d = load_json(response[\"body\"])\nvars[\"leaked\"] = d[\"echo\"]\nvars[\"safe\"] = d[\"ok\"]\nresult[\"is_failed\"] = true\nresult[\"error_message\"] = \"script failed: \" + d[\"echo\"]",
+		"success_when": [{
+			"status_code": [{"is": "200"}],
+			"body": [{"is": "{{SEC}}"}, {"is_not": "{\"echo\":\"{{SEC}}\",\"ok\":\"visible\"}"}]
+		}]
+	}`
+	task, err := NewTask(raw, &HTTPTask{})
+	require.NoError(t, err)
+	require.NoError(t, task.RenderTemplateAndInit(nil))
+	require.NoError(t, task.Run())
+
+	tags, fields := task.GetResults()
+	require.Equal(t, "FAIL", tags["status"])
+	failReason, _ := fields["fail_reason"].(string)
+	require.Contains(t, failReason, "HTTP status: expect to be `200', got `500'")
+	require.Contains(t, failReason, "response body: expect to be `{{SEC}}', got `[redacted]'")
+	require.Contains(t, failReason, "response body: shoud not be [redacted]")
+	require.Contains(t, failReason, "script failed: [redacted]")
+	require.NotContains(t, resultJSON([]any{tags, fields}), secret)
+
+	vars := task.GetPostScriptVars()
+	require.NotNil(t, vars)
+	require.Equal(t, "[redacted]", vars["leaked"])
+	require.Equal(t, "visible", vars["safe"])
+}
+
+func TestInlineSecureWebsocketAssertionFailureRedactsEcho(t *testing.T) {
+	const (
+		secret   = "ws-inline-secret-token-77"
+		fragment = "ws-inline-sec"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		mt, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := conn.WriteMessage(mt, append(msg, []byte("|status=err")...)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+
+	wsURL := strings.Replace(server.URL, "http:", "ws:", 1)
+	raw := `{
+		"name": "inline-ws",
+		"url": "` + wsURL + `",
+		"message": "{{QA_MARK}}",
+		"config_vars": [{"name": "QA_MARK", "value": "` + secret + `", "secure": true}],
+		"success_when": [{
+			"response_message": [{"is": "expected-not-found"}]
+		}]
+	}`
+	task, err := NewTask(raw, &WebsocketTask{})
+	require.NoError(t, err)
+	require.NoError(t, task.RenderTemplateAndInit(nil))
+	require.NoError(t, task.Run())
+
+	tags, fields := task.GetResults()
+	require.Equal(t, "FAIL", tags["status"])
+	require.JSONEq(t, `[{"name":"QA_MARK","secure":true}]`, fields["config_vars"].(string))
+	require.Equal(t, "{{QA_MARK}}", fields["sent_message"])
+	require.Equal(t, "[redacted]|status=err", fields["response_message"])
+	require.Equal(t, "response message: expect to be `expected-not-found', got `[redacted]'", fields["fail_reason"])
+
+	wire := resultJSON([]any{tags, fields})
+	require.NotContains(t, wire, secret)
+	require.NotContains(t, fields["fail_reason"], fragment)
+
+	var message map[string]any
+	require.NoError(t, json.Unmarshal([]byte(fields["message"].(string)), &message))
+	require.Equal(t, fields["fail_reason"], message["fail_reason"])
+}
+
+func TestInlineSecureMultiAndNonSecureControl(t *testing.T) {
+	const secret = "multi-inline-secret-55"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("echo:" + string(body)))
+	}))
+	defer server.Close()
+
+	step := resultJSON(&HTTPTask{
+		URL:    server.URL,
+		Method: "POST",
+		AdvanceOptions: &HTTPAdvanceOption{
+			RequestBody: &HTTPOptBody{BodyType: "text/plain", Body: "{{SEC}}"},
+		},
+		SuccessWhen: []*HTTPSuccess{{Body: []*SuccessOption{{Contains: "never-matches"}}}},
+	})
+
+	multi := &MultiTask{
+		Task: &Task{ConfigVars: []*ConfigVar{{Name: "SEC", Value: secret, Secure: true}}},
+		Steps: []*MultiStep{
+			{Type: stepTypeHTTP, TaskString: step},
+		},
+	}
+	task, err := NewTask("", multi)
+	require.NoError(t, err)
+	require.NoError(t, task.RenderTemplateAndInit(nil))
+	require.NoError(t, task.Run())
+	tags, fields := task.GetResults()
+	require.Equal(t, "FAIL", tags["status"])
+	require.Contains(t, fields["fail_reason"], "response body: do not contains `never-matches', got `[redacted]'")
+	require.NotContains(t, resultJSON([]any{tags, fields}), secret)
+
+	// Multi-step task: step 1 extracts a secure variable used by step 2 whose assertion fails.
+	const extractedSecret = "step1-extracted-secret-88"
+	step1Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"token":"` + extractedSecret + `"}`))
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("echo:" + string(body)))
+	}))
+	defer step1Server.Close()
+
+	loginStep := resultJSON(&HTTPTask{
+		URL:        step1Server.URL + "/login",
+		Method:     "GET",
+		PostScript: `d = load_json(response["body"]); vars["tok"] = d["token"]; result["is_failed"] = false`,
+	})
+	useStep := resultJSON(&HTTPTask{
+		URL:    step1Server.URL + "/echo",
+		Method: "POST",
+		AdvanceOptions: &HTTPAdvanceOption{
+			RequestBody: &HTTPOptBody{BodyType: "text/plain", Body: "{{TOK}}"},
+		},
+		SuccessWhen: []*HTTPSuccess{{Body: []*SuccessOption{{Contains: "never-matches"}}}},
+	})
+	multiExtracted := &MultiTask{
+		Task: &Task{},
+		Steps: []*MultiStep{
+			{Type: stepTypeHTTP, TaskString: loginStep, ExtractedVars: []MultiExtractedVar{{Name: "TOK", Field: "tok", Secure: true}}},
+			{Type: stepTypeHTTP, TaskString: useStep},
+		},
+	}
+	extTask, err := NewTask("", multiExtracted)
+	require.NoError(t, err)
+	require.NoError(t, extTask.RenderTemplateAndInit(nil))
+	require.NoError(t, extTask.Run())
+	extTags, extFields := extTask.GetResults()
+	require.Equal(t, "FAIL", extTags["status"])
+	require.Contains(t, extFields["fail_reason"], "response body: do not contains `never-matches', got `[redacted]'")
+	require.NotContains(t, resultJSON([]any{extTags, extFields}), extractedSecret)
+
+	// Non-secure inline variable keeps full response echo in fail_reason.
+	plainTask, err := NewTask(`{
+		"name": "plain-http",
+		"url": "`+server.URL+`",
+		"method": "POST",
+		"config_vars": [{"name": "PLAIN", "value": "visible-marker", "secure": false}],
+		"advance_options": {"request_body": {"body_type": "text/plain", "body": "{{PLAIN}}"}},
+		"success_when": [{"body": [{"contains": "never-matches"}]}]
+	}`, &HTTPTask{})
+	require.NoError(t, err)
+	require.NoError(t, plainTask.RenderTemplateAndInit(nil))
+	require.NoError(t, plainTask.Run())
+	_, plainFields := plainTask.GetResults()
+	require.Equal(t, "response body: do not contains `never-matches', got `echo:visible-marker'", plainFields["fail_reason"])
+}
+
+func TestInlineSecureTCPAndGRPCAssertionFailureRedactsEcho(t *testing.T) {
+	const secret = "proto-inline-secret-33"
+	tcpTask := &TCPTask{
+		Task:            &Task{ConfigVars: []*ConfigVar{{Name: "SEC", Value: secret, Secure: true}}},
+		Host:            "example.test",
+		Port:            "443",
+		SuccessWhen:     []*TCPSuccess{{ResponseMessage: []*SuccessOption{{Is: "pong"}}}},
+		responseMessage: "echo-" + secret,
+	}
+	task, err := NewTask("", tcpTask)
+	require.NoError(t, err)
+	tags, fields := task.GetResults()
+	require.Equal(t, "FAIL", tags["status"])
+	require.Equal(t, "response message: expect to be `pong', got `[redacted]'", fields["fail_reason"])
+	require.Equal(t, "echo-[redacted]", fields["response_message"])
+	require.NotContains(t, resultJSON([]any{tags, fields}), secret)
+
+	grpcTask := &GRPCTask{
+		Task:        &Task{ConfigVars: []*ConfigVar{{Name: "SEC", Value: secret, Secure: true}}},
+		Server:      "example.test:443",
+		SuccessWhen: []*GRPCSuccess{{Body: []*SuccessOption{{Contains: "expected"}}}},
+		result:      []byte(`{"echo":"` + secret + `"}`),
+	}
+	gTask, err := NewTask("", grpcTask)
+	require.NoError(t, err)
+	gTags, gFields := gTask.GetResults()
+	require.Equal(t, "FAIL", gTags["status"])
+	require.Equal(t, "response body: do not contains `expected', got `[redacted]'", gFields["fail_reason"])
+	require.NotContains(t, resultJSON([]any{gTags, gFields}), secret)
+}
+
+func TestInlineSecureReviewRegressions(t *testing.T) {
+	t.Run("computed template assertion operand hides transformed secret", func(t *testing.T) {
+		const secret = "hex-secret-42"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("mismatch"))
+		}))
+		defer server.Close()
+
+		task, err := NewTask(`{
+			"name": "computed-operand",
+			"url": "`+server.URL+`",
+			"method": "GET",
+			"config_vars": [{"name": "SEC", "value": "`+secret+`", "secure": true}],
+			"success_when": [{"body": [{"is": "{{printf \"%x\" SEC}}"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		_, fields := task.GetResults()
+		require.Contains(t, fields["fail_reason"], "{{printf \"%x\" SEC}}")
+		require.NotContains(t, resultJSON(fields), "6865782d7365637265742d3432")
+		reasons, _ := task.CheckResult()
+		require.NotContains(t, strings.Join(reasons, ";"), "6865782d7365637265742d3432")
+	})
+
+	t.Run("netpath inline secret redacted in init error", func(t *testing.T) {
+		const secret = "netpath-proto-secret"
+		task, err := NewTask(`{
+			"external_id": "np-1",
+			"frequency": "1m",
+			"host": "example.test",
+			"protocol": "{{SEC}}",
+			"config_vars": [{"name": "SEC", "value": "`+secret+`", "secure": true}],
+			"success_when": [{"e2e_status": [{"op": "eq", "target": "reached"}]}]
+		}`, &NetPathTask{})
+		require.NoError(t, err)
+		err = task.RenderTemplateAndInit(nil)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), secret)
+		require.Contains(t, err.Error(), "[redacted]")
+	})
+
+	t.Run("multi step-local secret, producing-step failure, and final step postScriptVars", func(t *testing.T) {
+		const (
+			stepSecret      = "step-local-secret-11"
+			extractedSecret = "123456"
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/fail-login" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"token":"` + extractedSecret + `"}`))
+				return
+			}
+			if r.URL.Path == "/login" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"token":` + extractedSecret + `}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"num":` + extractedSecret + `,"ok":200}`))
+		}))
+		defer server.Close()
+
+		// Case 1: step-local config_var + producing step fails status assertion.
+		failStep := resultJSON(&HTTPTask{
+			Task:       &Task{ConfigVars: []*ConfigVar{{Name: "LOCAL", Value: stepSecret, Secure: true}}},
+			URL:        server.URL + "/fail-login",
+			Method:     "GET",
+			PostScript: `d = load_json(response["body"]); vars["tok"] = d["token"]; result["is_failed"] = false`,
+			SuccessWhen: []*HTTPSuccess{
+				{StatusCode: []*SuccessOption{{Is: "200"}}},
+			},
+		})
+		skippedStep := resultJSON(&HTTPTask{
+			Task:   &Task{ConfigVars: []*ConfigVar{{Name: "SKIP_SEC", Value: "skipped-secret-22", Secure: true}}},
+			URL:    server.URL + "/echo",
+			Method: "GET",
+		})
+		multiFail := &MultiTask{
+			Task: &Task{},
+			Steps: []*MultiStep{
+				{Type: stepTypeHTTP, TaskString: failStep, ExtractedVars: []MultiExtractedVar{{Name: "TOK", Field: "tok", Secure: true}}},
+				{Type: stepTypeHTTP, TaskString: skippedStep},
+			},
+		}
+		task, err := NewTask("", multiFail)
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+		tags, fields := task.GetResults()
+		wire := resultJSON([]any{tags, fields})
+		require.NotContains(t, wire, stepSecret)
+		require.NotContains(t, wire, "skipped-secret-22")
+		require.NotContains(t, wire, extractedSecret)
+
+		// Case 2: final step returns numeric secret in postScriptVars.
+		okLogin := resultJSON(&HTTPTask{
+			URL:        server.URL + "/login",
+			Method:     "GET",
+			PostScript: `d = load_json(response["body"]); vars["tok"] = d["token"]; result["is_failed"] = false`,
+		})
+		finalStep := resultJSON(&HTTPTask{
+			URL:        server.URL + "/echo",
+			Method:     "GET",
+			PostScript: `d = load_json(response["body"]); vars["num"] = d["num"]; vars["ok"] = d["ok"]; result["is_failed"] = false`,
+		})
+		multiVars := &MultiTask{
+			Task: &Task{},
+			Steps: []*MultiStep{
+				{Type: stepTypeHTTP, TaskString: okLogin, ExtractedVars: []MultiExtractedVar{{Name: "TOK", Field: "tok", Secure: true}}},
+				{Type: stepTypeHTTP, TaskString: finalStep},
+			},
+		}
+		vTask, err := NewTask("", multiVars)
+		require.NoError(t, err)
+		require.NoError(t, vTask.RenderTemplateAndInit(nil))
+		require.NoError(t, vTask.Run())
+		vars := vTask.GetPostScriptVars()
+		require.NotNil(t, vars)
+		require.Equal(t, "[redacted]", vars["num"])
+		require.EqualValues(t, 200, vars["ok"])
+	})
+
+	t.Run("task Clear isolates ExtractedVars across executions", func(t *testing.T) {
+		task, err := NewTask(`{"url":"http://example.test/{{EXT}}","method":"GET","success_when":[{}]}`, &HTTPTask{})
+		require.NoError(t, err)
+		task.AddExtractedVar(&ConfigVar{Name: "EXT", Value: "first-secret", Secure: true})
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		task.Clear()
+		require.Empty(t, task.(*HTTPTask).ExtractedVars)
+		err = task.RenderTemplateAndInit(nil)
+		require.Error(t, err)
+	})
+
+	t.Run("numeric secret exact-match does not corrupt unrelated numbers", func(t *testing.T) {
+		task := &Task{ConfigVars: []*ConfigVar{{Name: "PIN", Value: "2", Secure: true}}}
+		vars := scrubVars(Vars{"pin": float64(2), "status": float64(200), "secret_2": "val"}, task.sharedRedactor(), task.secureScalarSet())
+		require.Equal(t, "[redacted]", vars["pin"])
+		require.EqualValues(t, 200, vars["status"])
+		require.Equal(t, "val", vars["secret_[redacted]"])
+	})
+
+	t.Run("script error redacted before truncation boundary", func(t *testing.T) {
+		const secret = "boundary-secret-token-xyz"
+		padding := strings.Repeat("a", MaxErrorMessageSize-5)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(padding + secret))
+		}))
+		defer server.Close()
+
+		task, err := NewTask(`{
+			"name": "script-truncate",
+			"url": "`+server.URL+`",
+			"method": "GET",
+			"config_vars": [{"name": "SEC", "value": "`+secret+`", "secure": true}],
+			"post_script": "result[\"is_failed\"] = true\nresult[\"error_message\"] = response[\"body\"]"
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		_, fields := task.GetResults()
+		require.NotContains(t, fields["fail_reason"], "bound")
+		require.NotContains(t, resultJSON(fields), secret)
+	})
+
+	t.Run("deterministic idempotent redaction for secret substring of placeholder and MaxMsgSize bound", func(t *testing.T) {
+		longExpected := strings.Repeat("x", MaxMsgSize+256)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("red-echo"))
+		}))
+		defer server.Close()
+
+		task, err := NewTask(`{
+			"name": "red task",
+			"url": "`+server.URL+`",
+			"method": "GET",
+			"config_vars": [{"name": "SEC", "value": "red", "secure": true}],
+			"success_when": [{"body": [{"contains": "`+longExpected+`"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		tags1, fields1 := task.GetResults()
+		tags2, fields2 := task.GetResults()
+		require.Equal(t, tags1, tags2)
+		require.Equal(t, fields1, fields2)
+		require.Equal(t, "[redacted] task", tags1["name"])
+		require.NotContains(t, fields1["fail_reason"], "[[redacted]")
+		msg, _ := fields1["message"].(string)
+		require.LessOrEqual(t, len(msg), MaxMsgSize)
+		require.True(t, json.Valid([]byte(msg)))
+	})
+
+	t.Run("DNS inline secret preserves redacted name and fixed OK status", func(t *testing.T) {
+		port := dnsFixturePlain(t, dnsFixtureReply, false)
+		task := dnsFixtureTask(t, "udp", port)
+		task.Name = "check example.com"
+		task.ConfigVars = []*ConfigVar{
+			{Name: "status_secret", Value: "OK", Secure: true},
+			{Name: "domain_secret", Value: "example.com", Secure: true},
+		}
+		_, err := NewTask("", task)
+		require.NoError(t, err)
+		fields := dnsAssertRun(t, task, true)
+		tags, _ := task.GetResults()
+		require.Equal(t, "OK", tags["status"])
+		require.NotContains(t, tags["name"], "example.com")
+		var msg map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fields["message"].(string)), &msg))
+		require.Equal(t, "OK", msg["status"])
+	})
+
+	t.Run("HTTP response_body redacts boundary secret and Basic Auth echo", func(t *testing.T) {
+		const pass = "boundary-secret-password-99"
+		expectedAuth := base64.StdEncoding.EncodeToString([]byte("alice:" + pass))
+		prefix := "auth=Basic " + expectedAuth + " "
+		padding := strings.Repeat("b", MaxBodySize-len(prefix)-6)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Auth-Echo", r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("auth=" + r.Header.Get("Authorization") + " " + padding + pass))
+		}))
+		defer server.Close()
+
+		task, err := NewTask(`{
+			"name": "auth-inline",
+			"url": "`+server.URL+`",
+			"method": "GET",
+			"config_vars": [{"name": "PASS", "value": "`+pass+`", "secure": true}],
+			"advance_options": {
+				"request_options": {"auth": {"username": "alice", "password": "{{PASS}}"}}
+			},
+			"success_when": [{"status_code": [{"is": "200"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		tags, fields := task.GetResults()
+		wire := resultJSON([]any{tags, fields})
+		require.NotContains(t, wire, pass)
+		require.NotContains(t, wire, expectedAuth)
+		require.NotContains(t, wire, "boundary-")
+	})
+
+	t.Run("multi downstream non-secure extraction scrubs inherited secret without altering array format", func(t *testing.T) {
+		const secret = "inherited-tok-42"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			switch r.URL.Path {
+			case "/s1":
+				_, _ = w.Write([]byte(`{"tok":"` + secret + `","items":["a","b"]}`))
+			default:
+				_, _ = w.Write([]byte(`{"echo":"seen:` + r.Header.Get("X-Tok") + `","got_items":"` + r.Header.Get("X-Items") + `"}`))
+			}
+		}))
+		defer server.Close()
+
+		s1 := resultJSON(&HTTPTask{
+			URL:        server.URL + "/s1",
+			Method:     "GET",
+			PostScript: `d = load_json(response["body"]); vars["tok"] = d["tok"]; vars["items"] = d["items"]; result["is_failed"] = false`,
+		})
+		s2 := resultJSON(&HTTPTask{
+			URL:    server.URL + "/s2",
+			Method: "GET",
+			AdvanceOptions: &HTTPAdvanceOption{
+				RequestOptions: &HTTPOptRequest{Headers: map[string]string{"X-Tok": "{{TOK}}", "X-Items": "{{ITEMS}}"}},
+			},
+			PostScript: `d = load_json(response["body"]); vars["echo"] = d["echo"]; vars["got_items"] = d["got_items"]; result["is_failed"] = false`,
+		})
+		multi := &MultiTask{
+			Task: &Task{},
+			Steps: []*MultiStep{
+				{
+					Type:       stepTypeHTTP,
+					TaskString: s1,
+					ExtractedVars: []MultiExtractedVar{
+						{Name: "TOK", Field: "tok", Secure: true},
+						{Name: "ITEMS", Field: "items"},
+					},
+				},
+				{
+					Type:       stepTypeHTTP,
+					TaskString: s2,
+					ExtractedVars: []MultiExtractedVar{
+						{Name: "ECHO", Field: "echo"},
+						{Name: "GOT_ITEMS", Field: "got_items"},
+					},
+				},
+			},
+		}
+		task, err := NewTask("", multi)
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		_, fields := task.GetResults()
+		require.NotContains(t, fields["steps"], secret)
+		var steps []MultiStep
+		require.NoError(t, json.Unmarshal([]byte(fields["steps"].(string)), &steps))
+		require.Len(t, steps, 2)
+		require.Equal(t, "seen:[redacted]", steps[1].ExtractedVars[0].Value)
+		require.Equal(t, "[a b]", steps[1].ExtractedVars[1].Value)
+	})
 }

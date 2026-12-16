@@ -331,7 +331,7 @@ func (t *HTTPTask) getResults() (tags map[string]string, fields map[string]inter
 		"request_header": t.reqHeader,
 	}
 
-	reasons, succFlag := t.CheckResult()
+	reasons, succFlag := t.checkResult()
 	if t.reqError != "" {
 		reasons = append(reasons, t.reqError)
 	}
@@ -628,7 +628,11 @@ func (t *HTTPTask) run() error {
 	}
 
 	if t.PostScript != "" {
-		if result, err := postScriptDo(t.PostScript, t.respBody, t.resp); err != nil {
+		var scrub *strings.Replacer
+		if t.hasSecureValue() {
+			scrub = t.sharedRedactor()
+		}
+		if result, err := postScriptDoWithScrub(t.PostScript, t.respBody, t.resp, scrub); err != nil {
 			t.reqError = err.Error()
 			goto result
 		} else {
@@ -640,7 +644,14 @@ func (t *HTTPTask) run() error {
 
 result:
 	if err != nil {
-		t.reqError = err.Error()
+		var urlErr *url.Error
+		if t.hasSecureValue() && t.rawTask != nil && t.rawTask.URL != "" && t.rawTask.URL != t.URL && errors.As(err, &urlErr) {
+			sanitized := *urlErr
+			sanitized.URL = t.rawTask.URL
+			t.reqError = sanitized.Error()
+		} else {
+			t.reqError = err.Error()
+		}
 	}
 
 	return nil
@@ -727,7 +738,7 @@ func (t *HTTPTask) checkResult() (reasons []string, succFlag bool) {
 
 		for k, vs := range chk.Header {
 			for _, v := range vs {
-				if err := v.check(t.resp.Header.Get(k), fmt.Sprintf("HTTP header `%s'", k)); err != nil {
+				if err := v.checkWithRedact(t.resp.Header.Get(k), fmt.Sprintf("HTTP header `%s'", k), t.hasSecureValue()); err != nil {
 					reasons = append(reasons, err.Error())
 				} else {
 					succFlag = true
@@ -738,7 +749,7 @@ func (t *HTTPTask) checkResult() (reasons []string, succFlag bool) {
 		// check body
 		if chk.Body != nil {
 			for _, v := range chk.Body {
-				if err := v.check(string(t.respBody), "response body"); err != nil {
+				if err := v.checkWithRedact(string(t.respBody), "response body", t.hasSecureValue()); err != nil {
 					reasons = append(reasons, err.Error())
 				} else {
 					succFlag = true
@@ -749,7 +760,7 @@ func (t *HTTPTask) checkResult() (reasons []string, succFlag bool) {
 		// check status code
 		if chk.StatusCode != nil {
 			for _, v := range chk.StatusCode {
-				if err := v.check(fmt.Sprintf(`%d`, t.resp.StatusCode), "HTTP status"); err != nil {
+				if err := v.checkWithOptions(fmt.Sprintf(`%d`, t.resp.StatusCode), "HTTP status", t.hasSecureValue(), false); err != nil {
 					reasons = append(reasons, err.Error())
 				} else {
 					succFlag = true

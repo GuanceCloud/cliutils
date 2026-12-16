@@ -47,20 +47,24 @@ type MultiStep struct {
 	Value         int                 `json:"value,omitempty"` // wait seconds for wait task
 	ExtractedVars []MultiExtractedVar `json:"extracted_vars,omitempty"`
 
-	result           map[string]interface{}
-	postScriptResult *ScriptResult
+	result            map[string]interface{}
+	postScriptResult  *ScriptResult
+	postScriptVars    Vars
+	postScriptVarsSet bool
 }
 
 type MultiTask struct {
 	*Task
 	Steps []*MultiStep `json:"steps"`
 
-	postScriptResult *ScriptResult
-	duration         time.Duration
-	extractedVars    []MultiExtractedVar
-	lastStep         int
-	lastHTTPStep     int
-	runtimePolicy    *httpRuntimePolicy
+	postScriptResult  *ScriptResult
+	postScriptVars    Vars
+	postScriptVarsSet bool
+	duration          time.Duration
+	extractedVars     []MultiExtractedVar
+	lastStep          int
+	lastHTTPStep      int
+	runtimePolicy     *httpRuntimePolicy
 }
 
 func (t *MultiTask) ensureRuntimePolicy() *httpRuntimePolicy {
@@ -122,16 +126,44 @@ func (t *MultiTask) clear() {
 	t.duration = 0
 	t.extractedVars = nil
 	t.postScriptResult = nil
+	t.postScriptVars = nil
+	t.postScriptVarsSet = false
 	t.lastStep = -1
 	t.lastHTTPStep = -1
 
 	for _, step := range t.Steps {
 		step.result = nil
 		step.postScriptResult = nil
+		step.postScriptVars = nil
+		step.postScriptVarsSet = false
 		for i := range step.ExtractedVars {
 			step.ExtractedVars[i].Value = ""
 		}
 	}
+}
+
+func (t *MultiTask) stepSecureInlineVars() []*ConfigVar {
+	if t == nil {
+		return nil
+	}
+	var vars []*ConfigVar
+	for _, step := range t.Steps {
+		if step == nil || step.Type != stepTypeHTTP || step.TaskString == "" {
+			continue
+		}
+		var payload struct {
+			ConfigVars []*ConfigVar `json:"config_vars"`
+		}
+		if json.Unmarshal([]byte(step.TaskString), &payload) != nil {
+			continue
+		}
+		for _, v := range payload.ConfigVars {
+			if v != nil && !(v.Type == TypeVariableGlobal && v.ID != "") && v.Secure && v.Value != "" {
+				vars = append(vars, v)
+			}
+		}
+	}
+	return vars
 }
 
 func (t *MultiTask) stop() {}
@@ -174,7 +206,7 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 
 	steps := []map[string]interface{}{}
 	var scrub *strings.Replacer
-	if t.hasSecureSharedValue() {
+	if t.hasSecureValue() {
 		scrub = t.sharedRedactor()
 	}
 
@@ -206,7 +238,11 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 		result["extracted_vars"] = extractedVars
 		if scrub != nil {
 			if reason, failed := result["fail_reason"].(string); failed {
-				result["fail_reason"] = safeSharedFailure(reason)
+				if t.hasSecureSharedValue() {
+					result["fail_reason"] = safeSharedFailure(reason)
+				} else {
+					result["fail_reason"] = scrub.Replace(reason)
+				}
 			}
 			// Skipped steps and initialization failures never call GetResults.
 			if _, executed := result["config_vars"]; !executed {
@@ -264,12 +300,40 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		// inject custom vars
 		task.SetCustomVars(t.ConfigVars)
 		err = task.RenderTemplateAndInit(t.globalVars)
+		var inheritedScrub *strings.Replacer
 		if err != nil {
 			err = fmt.Errorf("init http step task failed: %w", err)
 		} else {
 			err = task.Run()
 			if err != nil {
 				err = fmt.Errorf("run http step task failed: %w", err)
+			}
+			if httpTask.hasSecureValue() {
+				inheritedScrub = httpTask.sharedRedactor()
+			}
+			// Protect the producing step's own results when it extracts secure values.
+			if httpTask.postScriptResult != nil {
+				for _, v := range step.ExtractedVars {
+					if !v.Secure {
+						continue
+					}
+					if value, ok := httpTask.postScriptResult.Vars[v.Field]; ok && value != nil {
+						if secretVal := formatExtractedSecret(value); secretVal != "" {
+							httpTask.addRunExtractedVar(&ConfigVar{
+								Name:   v.Name,
+								Secure: true,
+								Value:  secretVal,
+							})
+						}
+						if formatted := fmt.Sprintf("%v", value); formatted != "" && formatted != formatExtractedSecret(value) {
+							httpTask.addRunExtractedVar(&ConfigVar{
+								Name:   v.Name,
+								Secure: true,
+								Value:  formatted,
+							})
+						}
+					}
+				}
 			}
 			tags, fields := task.GetResults()
 			for k, v := range tags {
@@ -284,6 +348,8 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		done := err == nil && result["status"] == "OK" || runCount+1 == maxCount
 		if done && httpTask.postScriptResult != nil {
 			step.postScriptResult = httpTask.postScriptResult
+			step.postScriptVars = task.GetPostScriptVars()
+			step.postScriptVarsSet = true
 			for i, v := range step.ExtractedVars {
 				value, ok := httpTask.postScriptResult.Vars[v.Field]
 				varValue := ""
@@ -291,7 +357,11 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 					varValue = fmt.Sprintf("%v", value)
 				}
 				if ok && !v.Secure && value != nil {
-					step.ExtractedVars[i].Value = varValue
+					displayValue := varValue
+					if inheritedScrub != nil {
+						displayValue = inheritedScrub.Replace(displayValue)
+					}
+					step.ExtractedVars[i].Value = displayValue
 				}
 
 				// set extracted vars, which can be used in next step
@@ -376,6 +446,8 @@ func (t *MultiTask) run() error {
 				// set post script result
 				if i == len(t.Steps)-1 {
 					t.postScriptResult = step.postScriptResult
+					t.postScriptVars = step.postScriptVars
+					t.postScriptVarsSet = step.postScriptVarsSet
 				}
 			}
 

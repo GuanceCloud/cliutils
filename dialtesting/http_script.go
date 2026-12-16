@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
@@ -62,6 +63,10 @@ func (m *ScriptHTTPMessage) String() (string, error) {
 //
 // bodyBytes is the body of the response and resp is the response from server.
 func postScriptDo(script string, bodyBytes []byte, resp *http.Response) (*ScriptResult, error) {
+	return postScriptDoWithScrub(script, bodyBytes, resp, nil)
+}
+
+func postScriptDoWithScrub(script string, bodyBytes []byte, resp *http.Response, scrub *strings.Replacer) (*ScriptResult, error) {
 	if script == "" || resp == nil {
 		return &ScriptResult{}, nil
 	}
@@ -72,14 +77,14 @@ func postScriptDo(script string, bodyBytes []byte, resp *http.Response) (*Script
 		StatusCode: resp.StatusCode,
 	}
 
-	if result, err := runPipeline(script, response, nil); err != nil {
+	if result, err := runPipelineWithScrub(script, response, nil, scrub); err != nil {
 		return nil, fmt.Errorf("run pipeline failed: %w", err)
 	} else {
 		return result, nil
 	}
 }
 
-func runPipeline(script string, response *ScriptHTTPRequestResponse, vars *Vars) (*ScriptResult, error) {
+func runPipelineWithScrub(script string, response *ScriptHTTPRequestResponse, vars *Vars, scrub *strings.Replacer) (*ScriptResult, error) {
 	scriptName := "script"
 
 	script = fmt.Sprintf(`
@@ -154,9 +159,14 @@ func runPipeline(script string, response *ScriptHTTPRequestResponse, vars *Vars)
 		return nil, fmt.Errorf("unmarshal vars failed: %w", err)
 	}
 
-	// limit error message length
+	// Redact secrets before truncation so a credential cannot straddle the cut boundary.
+	if scrub != nil && result.ErrorMessage != "" {
+		result.ErrorMessage = scrub.Replace(result.ErrorMessage)
+	}
+
+	// Limit error message length.
 	if len(result.ErrorMessage) > MaxErrorMessageSize {
-		result.ErrorMessage = result.ErrorMessage[:MaxErrorMessageSize] + "..."
+		result.ErrorMessage = strings.ToValidUTF8(result.ErrorMessage[:MaxErrorMessageSize], "") + "..."
 	}
 
 	return &ScriptResult{

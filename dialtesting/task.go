@@ -192,11 +192,12 @@ type Task struct {
 
 	Disabled uint8 `json:"disabled"`
 
-	isTemplate bool
-	globalVars map[string]Variable
-	option     map[string]string
-	fm         template.FuncMap
-	beforeRun  func(*Task) error
+	isTemplate       bool
+	globalVars       map[string]Variable
+	runExtractedVars []*ConfigVar
+	option           map[string]string
+	fm               template.FuncMap
+	beforeRun        func(*Task) error
 }
 
 type TaskConfig struct {
@@ -442,8 +443,8 @@ func (t *Task) GetResults() (tags map[string]string, fields map[string]interface
 	// task
 	fields["task"] = t.getRawTask()
 
-	if t.hasSecureSharedValue() {
-		t.protectSharedResult(tags, fields)
+	if t.hasSecureValue() {
+		t.protectResult(tags, fields, t.hasSecureSharedValue())
 	}
 	if multi, ok := t.child.(*MultiTask); ok && multi.lastHTTPStep >= 0 && len(t.globalVars) > 0 {
 		if reason, ok := fields["fail_reason"].(string); ok && isDestinationFailure(reason) {
@@ -661,6 +662,7 @@ func (t *Task) RenderTemplateAndInit(globalVariables map[string]Variable) error 
 	// Each run owns its values. Steps and retries share this snapshot, while the
 	// saved binding retains its UUID and never acquires a decrypted value.
 	t.globalVars = make(map[string]Variable)
+	t.runExtractedVars = append([]*ConfigVar(nil), t.ExtractedVars...)
 	fm := getDefaultFunc()
 	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.ExtractedVars, t.CustomVars} {
 		for _, v := range vars {
@@ -723,6 +725,13 @@ func (t *Task) AddExtractedVar(v *ConfigVar) {
 	t.ExtractedVars = append(t.ExtractedVars, v)
 }
 
+func (t *Task) addRunExtractedVar(v *ConfigVar) {
+	if v == nil {
+		return
+	}
+	t.runExtractedVars = append(t.runExtractedVars, v)
+}
+
 func (t *Task) SetCustomVars(vars []*ConfigVar) {
 	t.CustomVars = vars
 }
@@ -733,8 +742,19 @@ func (t *Task) GetVariableValue(variable Variable) (string, error) {
 
 func (t *Task) CheckResult() ([]string, bool) {
 	reasons, ok := t.child.checkResult()
-	if len(reasons) > 0 && t.hasSecureSharedValue() {
-		return []string{"dialtesting request failed"}, ok
+	if len(reasons) == 0 {
+		return reasons, ok
+	}
+	if t.hasSecureSharedValue() {
+		return []string{sharedFailure}, ok
+	}
+	if t.hasSecureInlineValue() {
+		scrub := t.sharedRedactor()
+		redacted := make([]string, len(reasons))
+		for i, reason := range reasons {
+			redacted[i] = scrub.Replace(reason)
+		}
+		return redacted, ok
 	}
 	return reasons, ok
 }
@@ -743,28 +763,41 @@ func (t *Task) GetPostScriptVars() Vars {
 	if t.hasSecureSharedValue() {
 		return nil
 	}
+	if ct, ok := t.child.(*MultiTask); ok {
+		if ct.postScriptVarsSet {
+			if ct.postScriptVars == nil {
+				return nil
+			}
+			if t.hasSecureInlineValue() {
+				return scrubVars(ct.postScriptVars, t.sharedRedactor(), t.secureScalarSet())
+			}
+			return ct.postScriptVars
+		}
+		if ct.postScriptResult == nil || ct.postScriptResult.Vars == nil {
+			return nil
+		}
+		if t.hasSecureInlineValue() {
+			return scrubVars(ct.postScriptResult.Vars, t.sharedRedactor(), t.secureScalarSet())
+		}
+		return ct.postScriptResult.Vars
+	}
+	var vars Vars
 	if ct, ok := t.child.(*HTTPTask); ok {
 		if ct.postScriptResult != nil {
-			return ct.postScriptResult.Vars
+			vars = ct.postScriptResult.Vars
 		}
-		return nil
-	}
-
-	if ct, ok := t.child.(*MultiTask); ok {
+	} else if ct, ok := t.child.(*GRPCTask); ok {
 		if ct.postScriptResult != nil {
-			return ct.postScriptResult.Vars
+			vars = ct.postScriptResult.Vars
 		}
+	}
+	if vars == nil {
 		return nil
 	}
-
-	if ct, ok := t.child.(*GRPCTask); ok {
-		if ct.postScriptResult != nil {
-			return ct.postScriptResult.Vars
-		}
-		return nil
+	if t.hasSecureInlineValue() {
+		return scrubVars(vars, t.sharedRedactor(), t.secureScalarSet())
 	}
-
-	return nil
+	return vars
 }
 
 var variableRe = regexp.MustCompile(`function "([^']*)" not defined`)
@@ -806,6 +839,13 @@ func hasTemplateTags(s string) bool {
 }
 
 func (t *Task) renderSuccessOption(v, dest *SuccessOption, fm template.FuncMap) error {
+	dest.rawIs = v.Is
+	dest.rawIsNot = v.IsNot
+	dest.rawContains = v.Contains
+	dest.rawNotContains = v.NotContains
+	dest.rawMatchRegex = v.MatchRegex
+	dest.rawNotMatchRe = v.NotMatchRegex
+
 	if text, err := t.GetParsedString(v.Is, fm); err != nil {
 		return fmt.Errorf("render body is failed: %w", err)
 	} else {

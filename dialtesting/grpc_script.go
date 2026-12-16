@@ -8,6 +8,7 @@ package dialtesting
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/point"
@@ -37,6 +38,10 @@ type ScriptGRPCMessage struct {
 //
 // bodyBytes is the JSON body of the gRPC response.
 func postScriptDoGRPC(script string, bodyBytes []byte) (*ScriptResult, error) {
+	return postScriptDoGRPCWithScrub(script, bodyBytes, nil)
+}
+
+func postScriptDoGRPCWithScrub(script string, bodyBytes []byte, scrub *strings.Replacer) (*ScriptResult, error) {
 	if script == "" || bodyBytes == nil {
 		return &ScriptResult{}, nil
 	}
@@ -45,14 +50,14 @@ func postScriptDoGRPC(script string, bodyBytes []byte) (*ScriptResult, error) {
 		Body: string(bodyBytes),
 	}
 
-	result, err := runPipelineGRPC(script, response, nil)
+	result, err := runPipelineGRPCWithScrub(script, response, nil, scrub)
 	if err != nil {
 		return nil, fmt.Errorf("run pipeline failed: %w", err)
 	}
 	return result, nil
 }
 
-func runPipelineGRPC(script string, response *ScriptGRPCRequestResponse, vars *Vars) (*ScriptResult, error) {
+func runPipelineGRPCWithScrub(script string, response *ScriptGRPCRequestResponse, vars *Vars, scrub *strings.Replacer) (*ScriptResult, error) {
 	scriptName := "script"
 
 	script = fmt.Sprintf(`
@@ -128,9 +133,14 @@ func runPipelineGRPC(script string, response *ScriptGRPCRequestResponse, vars *V
 		return nil, fmt.Errorf("unmarshal vars failed: %w", err)
 	}
 
-	// limit error message length
+	// Redact secrets before truncation so a credential cannot straddle the cut boundary.
+	if scrub != nil && result.ErrorMessage != "" {
+		result.ErrorMessage = scrub.Replace(result.ErrorMessage)
+	}
+
+	// Limit error message length.
 	if len(result.ErrorMessage) > MaxErrorMessageSize {
-		result.ErrorMessage = result.ErrorMessage[:MaxErrorMessageSize] + "..."
+		result.ErrorMessage = strings.ToValidUTF8(result.ErrorMessage[:MaxErrorMessageSize], "") + "..."
 	}
 
 	return &ScriptResult{
