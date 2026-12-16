@@ -64,6 +64,7 @@ type MultiTask struct {
 	extractedVars     []MultiExtractedVar
 	lastStep          int
 	lastHTTPStep      int
+	runCanceledErr    error
 	runtimePolicy     *httpRuntimePolicy
 }
 
@@ -144,28 +145,26 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask) {
+func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask, runCtx context.Context) {
 	if httpTask == nil {
 		return
 	}
 	p := t.loadRuntimePolicy()
-	if p == nil {
-		return
-	}
-	p.mu.RLock()
-	validator := p.resolvedIPValidator
-	disableRedirect := p.disableRedirect
-	parentRunCtx := p.parentRunCtx
-	p.mu.RUnlock()
+	if p != nil {
+		p.mu.RLock()
+		validator := p.resolvedIPValidator
+		disableRedirect := p.disableRedirect
+		p.mu.RUnlock()
 
-	if validator != nil {
-		httpTask.SetResolvedIPValidator(validator)
+		if validator != nil {
+			httpTask.SetResolvedIPValidator(validator)
+		}
+		if disableRedirect {
+			httpTask.SetDisableRedirect(true)
+		}
 	}
-	if disableRedirect {
-		httpTask.SetDisableRedirect(true)
-	}
-	if parentRunCtx != nil {
-		httpTask.SetRunContext(parentRunCtx)
+	if runCtx != nil {
+		httpTask.SetRunContext(runCtx)
 	}
 }
 
@@ -177,6 +176,7 @@ func (t *MultiTask) clear() {
 	t.postScriptVarsSet = false
 	t.lastStep = -1
 	t.lastHTTPStep = -1
+	t.runCanceledErr = nil
 
 	for _, step := range t.Steps {
 		step.result = nil
@@ -238,7 +238,11 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 		tags[k] = v
 	}
 
-	if t.lastHTTPStep > -1 {
+	if t.runCanceledErr != nil {
+		tags["status"] = "FAIL"
+		fields["success"] = -1
+		fields["fail_reason"] = t.runCanceledErr.Error()
+	} else if t.lastHTTPStep > -1 {
 		step := t.Steps[t.lastHTTPStep]
 		if step.result != nil {
 			if step.result["status"] == "OK" {
@@ -305,7 +309,7 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 	return tags, fields
 }
 
-func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error) {
+func (t *MultiTask) runHTTPStep(step *MultiStep, runCtx context.Context) (map[string]interface{}, error) {
 	var err error
 	var task ITask
 	runCount := 0
@@ -324,7 +328,6 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		interval = time.Duration(step.Retry.Interval) * time.Millisecond
 	}
 
-	runCtx := t.getParentRunContext()
 	for runCount < maxCount {
 		if runCtx != nil {
 			if ctxErr := runCtx.Err(); ctxErr != nil {
@@ -341,7 +344,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		if t.beforeRun != nil {
 			task.SetBeforeRun(t.beforeRun)
 		}
-		t.applyRuntimePolicyToStep(httpTask)
+		t.applyRuntimePolicyToStep(httpTask, runCtx)
 		task.SetOption(t.GetOption())
 		for _, v := range t.extractedVars {
 			task.AddExtractedVar(&ConfigVar{
@@ -464,6 +467,7 @@ func (t *MultiTask) run() error {
 				t.duration = time.Since(now)
 				t.lastStep = lastStep
 				t.lastHTTPStep = lastHTTPStep
+				t.runCanceledErr = ctxErr
 				return ctxErr
 			}
 		}
@@ -494,7 +498,7 @@ func (t *MultiTask) run() error {
 					lastHTTPStep = i
 				}
 
-				result, err := t.runHTTPStep(step)
+				result, err := t.runHTTPStep(step, runCtx)
 
 				for k, v := range result {
 					step.result[k] = v
@@ -503,6 +507,7 @@ func (t *MultiTask) run() error {
 					t.duration = time.Since(now)
 					t.lastStep = lastStep
 					t.lastHTTPStep = lastHTTPStep
+					t.runCanceledErr = runCtx.Err()
 					return runCtx.Err()
 				}
 				if err != nil {
@@ -528,6 +533,7 @@ func (t *MultiTask) run() error {
 					t.duration = time.Since(now)
 					t.lastStep = lastStep
 					t.lastHTTPStep = lastHTTPStep
+					t.runCanceledErr = sleepErr
 					return sleepErr
 				}
 			}

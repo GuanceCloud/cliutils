@@ -178,4 +178,69 @@ func TestMultiTaskSetRunContextCancelsWaitRetryAndChildHTTP(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.Less(t, elapsed, time.Second)
 	})
+
+	t.Run("canceled wait after successful HTTP step reports FAIL and preserves context sentinel with secure shared var", func(t *testing.T) {
+		okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer okSrv.Close()
+
+		stepJSON, err := json.Marshal(map[string]interface{}{
+			"name":   "ok-step",
+			"method": "GET",
+			"url":    okSrv.URL,
+			"advance_options": map[string]interface{}{
+				"request_options": map[string]interface{}{
+					"headers": map[string]string{
+						"X-Token": "{{secret_tok}}",
+					},
+				},
+			},
+			"success_when": []map[string]interface{}{
+				{"status_code": []map[string]interface{}{{"is": "200"}}},
+			},
+		})
+		require.NoError(t, err)
+
+		rawTask, err := json.Marshal(map[string]interface{}{
+			"name": "multi-cancel-after-ok",
+			"config_vars": []map[string]interface{}{
+				{
+					"name":   "secret_tok",
+					"id":     "var_secret_1",
+					"type":   "global",
+					"secure": true,
+				},
+			},
+			"steps": []map[string]interface{}{
+				{"type": "http", "task": string(stepJSON)},
+				{"type": "wait", "value": 10},
+				{"type": "http", "task": string(stepJSON)},
+			},
+		})
+		require.NoError(t, err)
+
+		multiTask := &MultiTask{}
+		task, err := NewTask(string(rawTask), multiTask)
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(map[string]Variable{
+			"var_secret_1": {
+				UUID:   "var_secret_1",
+				Value:  "super-secret-token",
+				Secure: true,
+			},
+		}))
+		defer task.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		multiTask.SetRunContext(ctx)
+
+		err = task.Run()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		tags, fields := task.GetResults()
+		require.Equal(t, "FAIL", tags["status"])
+		require.Equal(t, -1, fields["success"])
+		require.NotEmpty(t, fields["fail_reason"])
+	})
 }
