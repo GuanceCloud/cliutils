@@ -637,4 +637,98 @@ func TestInlineSecureReviewRegressions(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(fields["message"].(string)), &msg))
 		require.Equal(t, "OK", msg["status"])
 	})
+
+	t.Run("HTTP response_body redacts boundary secret and Basic Auth echo", func(t *testing.T) {
+		const pass = "boundary-secret-password-99"
+		expectedAuth := base64.StdEncoding.EncodeToString([]byte("alice:" + pass))
+		prefix := "auth=Basic " + expectedAuth + " "
+		padding := strings.Repeat("b", MaxBodySize-len(prefix)-6)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Auth-Echo", r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("auth=" + r.Header.Get("Authorization") + " " + padding + pass))
+		}))
+		defer server.Close()
+
+		task, err := NewTask(`{
+			"name": "auth-inline",
+			"url": "`+server.URL+`",
+			"method": "GET",
+			"config_vars": [{"name": "PASS", "value": "`+pass+`", "secure": true}],
+			"advance_options": {
+				"request_options": {"auth": {"username": "alice", "password": "{{PASS}}"}}
+			},
+			"success_when": [{"status_code": [{"is": "200"}]}]
+		}`, &HTTPTask{})
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		tags, fields := task.GetResults()
+		wire := resultJSON([]any{tags, fields})
+		require.NotContains(t, wire, pass)
+		require.NotContains(t, wire, expectedAuth)
+		require.NotContains(t, wire, "boundary-")
+	})
+
+	t.Run("multi downstream non-secure extraction scrubs inherited secret without altering array format", func(t *testing.T) {
+		const secret = "inherited-tok-42"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			switch r.URL.Path {
+			case "/s1":
+				_, _ = w.Write([]byte(`{"tok":"` + secret + `","items":["a","b"]}`))
+			default:
+				_, _ = w.Write([]byte(`{"echo":"seen:` + r.Header.Get("X-Tok") + `","got_items":"` + r.Header.Get("X-Items") + `"}`))
+			}
+		}))
+		defer server.Close()
+
+		s1 := resultJSON(&HTTPTask{
+			URL:        server.URL + "/s1",
+			Method:     "GET",
+			PostScript: `d = load_json(response["body"]); vars["tok"] = d["tok"]; vars["items"] = d["items"]; result["is_failed"] = false`,
+		})
+		s2 := resultJSON(&HTTPTask{
+			URL:    server.URL + "/s2",
+			Method: "GET",
+			AdvanceOptions: &HTTPAdvanceOption{
+				RequestOptions: &HTTPOptRequest{Headers: map[string]string{"X-Tok": "{{TOK}}", "X-Items": "{{ITEMS}}"}},
+			},
+			PostScript: `d = load_json(response["body"]); vars["echo"] = d["echo"]; vars["got_items"] = d["got_items"]; result["is_failed"] = false`,
+		})
+		multi := &MultiTask{
+			Task: &Task{},
+			Steps: []*MultiStep{
+				{
+					Type:       stepTypeHTTP,
+					TaskString: s1,
+					ExtractedVars: []MultiExtractedVar{
+						{Name: "TOK", Field: "tok", Secure: true},
+						{Name: "ITEMS", Field: "items"},
+					},
+				},
+				{
+					Type:       stepTypeHTTP,
+					TaskString: s2,
+					ExtractedVars: []MultiExtractedVar{
+						{Name: "ECHO", Field: "echo"},
+						{Name: "GOT_ITEMS", Field: "got_items"},
+					},
+				},
+			},
+		}
+		task, err := NewTask("", multi)
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		_, fields := task.GetResults()
+		require.NotContains(t, fields["steps"], secret)
+		var steps []MultiStep
+		require.NoError(t, json.Unmarshal([]byte(fields["steps"].(string)), &steps))
+		require.Len(t, steps, 2)
+		require.Equal(t, "seen:[redacted]", steps[1].ExtractedVars[0].Value)
+		require.Equal(t, "[a b]", steps[1].ExtractedVars[1].Value)
+	})
 }

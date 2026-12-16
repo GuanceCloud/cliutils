@@ -43,7 +43,9 @@ func (t *Task) protectResult(tags map[string]string, fields map[string]any, stri
 			tags[key] = scrub.Replace(value)
 		}
 	}
-	if _, isDNS := t.child.(*DNSTask); !isDNS && t.Name != "" {
+	if strictShared {
+		tags["name"] = t.Name
+	} else if _, isDNS := t.child.(*DNSTask); !isDNS && t.Name != "" {
 		tags["name"] = scrub.Replace(t.Name)
 	}
 	restoreSharedTargets(raw, tags)
@@ -150,6 +152,7 @@ func (t *Task) sharedMessage(
 			return boundJSONMessage(dnsMessage, MaxMsgSize)
 		}
 	case *HTTPTask:
+		httpTask := t.child.(*HTTPTask)
 		options, _ := raw["advance_options"].(map[string]any)
 		request, _ := options["request_options"].(map[string]any)
 		headers, _ := request["headers"].(map[string]any)
@@ -162,16 +165,24 @@ func (t *Task) sharedMessage(
 		}
 		message["request_header"] = headers
 		message["request_body"] = body
-		if !strictShared && tags["status"] == "FAIL" {
-			var orig map[string]any
-			if json.Unmarshal([]byte(original), &orig) == nil {
-				if respBody, ok := orig["response_body"].(string); ok {
-					message["response_body"] = scrub.Replace(respBody)
-				}
-				if respHeader, ok := orig["response_header"]; ok {
-					message["response_header"] = scrubAnyValue(respHeader, scrub, nil)
-				}
+		notSave := httpTask.AdvanceOptions != nil && httpTask.AdvanceOptions.Secret != nil && httpTask.AdvanceOptions.Secret.NoSaveResponseBody
+		if !strictShared && tags["status"] == "FAIL" && !notSave && httpTask.resp != nil {
+			// Scrub raw response body before MaxBodySize truncation so credentials
+			// cannot straddle the cut boundary.
+			respBody := scrub.Replace(string(httpTask.respBody))
+			if len(respBody) > MaxBodySize {
+				respBody = strings.ToValidUTF8(respBody[:MaxBodySize], "") + "..."
 			}
+			message["response_body"] = respBody
+			respHeader := make(map[string][]string, len(httpTask.resp.Header))
+			for k, vals := range httpTask.resp.Header {
+				scrubbedVals := make([]string, len(vals))
+				for i, val := range vals {
+					scrubbedVals[i] = scrub.Replace(val)
+				}
+				respHeader[scrub.Replace(k)] = scrubbedVals
+			}
+			message["response_header"] = respHeader
 		}
 	case *WebsocketTask:
 		if !strictShared && tags["status"] == "FAIL" {
@@ -336,6 +347,24 @@ func (t *Task) secureValues() []string {
 			}
 		}
 	}
+	if len(values) > 0 {
+		switch child := t.child.(type) {
+		case *HTTPTask:
+			if child.AdvanceOptions != nil && child.AdvanceOptions.RequestOptions != nil && child.AdvanceOptions.RequestOptions.Auth != nil {
+				auth := child.AdvanceOptions.RequestOptions.Auth
+				if auth.Username != "" || auth.Password != "" {
+					values = append(values, auth.Username+":"+auth.Password)
+				}
+			}
+		case *WebsocketTask:
+			if child.AdvanceOptions != nil && child.AdvanceOptions.Auth != nil {
+				auth := child.AdvanceOptions.Auth
+				if auth.Username != "" || auth.Password != "" {
+					values = append(values, auth.Username+":"+auth.Password)
+				}
+			}
+		}
+	}
 	return values
 }
 
@@ -445,18 +474,27 @@ func scrubAnyValue(value any, scrub *strings.Replacer, scalarSecrets map[string]
 	case string:
 		return scrub.Replace(v)
 	case []any:
+		if _, match := scalarSecrets[resultJSON(v)]; match {
+			return "[redacted]"
+		}
 		out := make([]any, len(v))
 		for i, item := range v {
 			out[i] = scrubAnyValue(item, scrub, scalarSecrets)
 		}
 		return out
 	case []string:
+		if _, match := scalarSecrets[resultJSON(v)]; match {
+			return "[redacted]"
+		}
 		out := make([]string, len(v))
 		for i, item := range v {
 			out[i] = scrub.Replace(item)
 		}
 		return out
 	case map[string]any:
+		if _, match := scalarSecrets[resultJSON(v)]; match {
+			return "[redacted]"
+		}
 		out := make(map[string]any, len(v))
 		for key, item := range v {
 			out[scrub.Replace(key)] = scrubAnyValue(item, scrub, scalarSecrets)
@@ -504,7 +542,7 @@ func scrubResultValueWithMode(value any, scrub *strings.Replacer, strictShared, 
 		for key, item := range v {
 			if preserveDNSEnums {
 				switch key {
-				case "status", "error_code", "rcode", "type", "op":
+				case "status", "error_code", "rcode", "type", "operator", "query_type", "record_type":
 					continue
 				}
 			}

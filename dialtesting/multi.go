@@ -300,12 +300,16 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		// inject custom vars
 		task.SetCustomVars(t.ConfigVars)
 		err = task.RenderTemplateAndInit(t.globalVars)
+		var inheritedScrub *strings.Replacer
 		if err != nil {
 			err = fmt.Errorf("init http step task failed: %w", err)
 		} else {
 			err = task.Run()
 			if err != nil {
 				err = fmt.Errorf("run http step task failed: %w", err)
+			}
+			if httpTask.hasSecureValue() {
+				inheritedScrub = httpTask.sharedRedactor()
 			}
 			// Protect the producing step's own results when it extracts secure values.
 			if httpTask.postScriptResult != nil {
@@ -314,11 +318,18 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 						continue
 					}
 					if value, ok := httpTask.postScriptResult.Vars[v.Field]; ok && value != nil {
-						if varValue := formatExtractedSecret(value); varValue != "" {
+						if secretVal := formatExtractedSecret(value); secretVal != "" {
 							httpTask.addRunExtractedVar(&ConfigVar{
 								Name:   v.Name,
 								Secure: true,
-								Value:  varValue,
+								Value:  secretVal,
+							})
+						}
+						if formatted := fmt.Sprintf("%v", value); formatted != "" && formatted != formatExtractedSecret(value) {
+							httpTask.addRunExtractedVar(&ConfigVar{
+								Name:   v.Name,
+								Secure: true,
+								Value:  formatted,
 							})
 						}
 					}
@@ -343,10 +354,14 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 				value, ok := httpTask.postScriptResult.Vars[v.Field]
 				varValue := ""
 				if value != nil {
-					varValue = formatExtractedSecret(value)
+					varValue = fmt.Sprintf("%v", value)
 				}
 				if ok && !v.Secure && value != nil {
-					step.ExtractedVars[i].Value = varValue
+					displayValue := varValue
+					if inheritedScrub != nil {
+						displayValue = inheritedScrub.Replace(displayValue)
+					}
+					step.ExtractedVars[i].Value = displayValue
 				}
 
 				// set extracted vars, which can be used in next step
