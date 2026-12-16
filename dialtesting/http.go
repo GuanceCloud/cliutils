@@ -112,15 +112,17 @@ type HTTPTask struct {
 	ttfbTime       float64
 	downloadTime   float64
 
-	destIP           string
-	rawTask          *HTTPTask
-	sslCertNotBefore int64
-	sslCertNotAfter  int64
-	protocol         string
-	httpTimeout      time.Duration
-	tlsConfig        *tls.Config
-	proxyFunc        func(*http.Request) (*url.URL, error)
-	runtimePolicy    *httpRuntimePolicy
+	destIP            string
+	rawTask           *HTTPTask
+	sslCertNotBefore  int64
+	sslCertNotAfter   int64
+	protocol          string
+	httpTimeout       time.Duration
+	tlsConfig         *tls.Config
+	proxyFunc         func(*http.Request) (*url.URL, error)
+	runtimePolicy     *httpRuntimePolicy
+	secureHeaderNames map[string]struct{}
+	bodyHasSecureVar  bool
 }
 
 type httpRuntimePolicy struct {
@@ -511,7 +513,6 @@ func (t *HTTPTask) run() error {
 		runClient *http.Client
 		runCtx    context.Context
 		cancelRun context.CancelFunc
-		timeout   time.Duration
 	)
 
 	trace := &httptrace.ClientTrace{
@@ -565,11 +566,11 @@ func (t *HTTPTask) run() error {
 		goto result
 	}
 
-	timeout = t.httpTimeout
-	if timeout <= 0 {
-		timeout = DefaultHTTPTimeout
+	if t.httpTimeout > 0 {
+		runCtx, cancelRun = context.WithTimeout(context.Background(), t.httpTimeout)
+	} else {
+		runCtx, cancelRun = context.WithCancel(context.Background())
 	}
-	runCtx, cancelRun = context.WithTimeout(context.Background(), timeout)
 	defer cancelRun()
 	t.setActiveRunContext(runCtx)
 	defer t.setActiveRunContext(nil)
@@ -1048,6 +1049,8 @@ func (t *HTTPTask) shouldPersistCookies() bool {
 
 func (t *HTTPTask) buildCheckRedirect() func(req *http.Request, via []*http.Request) error {
 	secureVals := t.secureHeaderValues()
+	secureHeaders := t.secureHeaderNames
+	bodyHasSecret := t.bodyHasSecureVar || t.requestBodyContainsSecret(secureVals)
 	return func(req *http.Request, via []*http.Request) error {
 		if t.isRedirectDisabled() || !t.isFollowRedirectEnabled() {
 			return http.ErrUseLastResponse
@@ -1071,8 +1074,13 @@ func (t *HTTPTask) buildCheckRedirect() func(req *http.Request, via []*http.Requ
 				req.Host = ""
 			}
 		}
-		if len(via) > 0 && via[0] != nil && !sameHTTPOrigin(via[0].URL, req.URL) {
-			stripSensitiveRedirectHeaders(req.Header, secureVals)
+		if len(via) > 0 && via[0] != nil && !sameEffectiveOrigin(via[0], req) {
+			if bodyHasSecret && req.Body != nil && req.Body != http.NoBody {
+				return wrapHTTPPolicyError(errors.New("cross-origin redirect with secret-bearing request body is not allowed"))
+			}
+			stripSensitiveRedirectHeaders(req.Header, secureVals, secureHeaders)
+		} else if len(via) > 0 && via[len(via)-1] != nil && !sameEffectiveOrigin(via[len(via)-1], req) {
+			req.Header.Del("Referer")
 		}
 		if t.getResolvedIPValidator() != nil && t.proxyFunc != nil {
 			proxyURL, err := t.proxyFunc(req)
@@ -1085,6 +1093,26 @@ func (t *HTTPTask) buildCheckRedirect() func(req *http.Request, via []*http.Requ
 		}
 		return nil
 	}
+}
+
+func sameEffectiveOrigin(a, b *http.Request) bool {
+	if a == nil || b == nil || !sameHTTPOrigin(a.URL, b.URL) {
+		return false
+	}
+	return strings.EqualFold(effectiveRequestHost(a), effectiveRequestHost(b))
+}
+
+func effectiveRequestHost(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	if req.Host != "" {
+		return req.Host
+	}
+	if req.URL != nil {
+		return req.URL.Host
+	}
+	return ""
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {
@@ -1113,6 +1141,87 @@ func effectiveURLPort(u *url.URL) string {
 	return ""
 }
 
+func (t *HTTPTask) secureVarNames() map[string]struct{} {
+	if t.Task == nil {
+		return nil
+	}
+	names := make(map[string]struct{})
+	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars} {
+		for _, v := range vars {
+			if v == nil || v.Name == "" {
+				continue
+			}
+			if v.Secure {
+				names[v.Name] = struct{}{}
+			}
+			if gv := t.globalVars[v.ID]; v.Type == TypeVariableGlobal && (v.Secure || gv.Secure) {
+				names[v.Name] = struct{}{}
+			}
+		}
+	}
+	return names
+}
+
+func templateUsesSecureVar(tmpl string, secureNames map[string]struct{}) bool {
+	if len(secureNames) == 0 || !hasTemplateTags(tmpl) {
+		return false
+	}
+	rest := tmpl
+	for {
+		start := strings.Index(rest, "{{")
+		if start < 0 {
+			return false
+		}
+		rest = rest[start+2:]
+		end := strings.Index(rest, "}}")
+		if end < 0 {
+			return false
+		}
+		expr := rest[:end]
+		rest = rest[end+2:]
+
+		for _, tok := range extractTemplateIdentifiers(expr) {
+			if _, ok := secureNames[tok]; ok {
+				return true
+			}
+		}
+	}
+}
+
+func extractTemplateIdentifiers(expr string) []string {
+	var idents []string
+	start := -1
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		isIdent := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (start >= 0 && c >= '0' && c <= '9')
+		if isIdent {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			idents = append(idents, expr[start:i])
+			start = -1
+		}
+	}
+	if start >= 0 {
+		idents = append(idents, expr[start:])
+	}
+	return idents
+}
+
+func (t *HTTPTask) requestBodyContainsSecret(secureVals []string) bool {
+	if len(secureVals) == 0 || t.reqBodyBytesBuffer == nil || t.reqBodyBytesBuffer.Len() == 0 {
+		return false
+	}
+	bodyStr := t.reqBodyBytesBuffer.String()
+	for _, secret := range secureVals {
+		if secret != "" && strings.Contains(bodyStr, secret) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *HTTPTask) secureHeaderValues() []string {
 	if t.Task == nil {
 		return nil
@@ -1134,7 +1243,7 @@ func (t *HTTPTask) secureHeaderValues() []string {
 	return values
 }
 
-func stripSensitiveRedirectHeaders(h http.Header, secureVals []string) {
+func stripSensitiveRedirectHeaders(h http.Header, secureVals []string, secureHeaderNames map[string]struct{}) {
 	if h == nil {
 		return
 	}
@@ -1146,8 +1255,12 @@ func stripSensitiveRedirectHeaders(h http.Header, secureVals []string) {
 		"X-Token",
 		"Cookie",
 		"Cookie2",
+		"Referer",
 	} {
 		h.Del(key)
+	}
+	for name := range secureHeaderNames {
+		h.Del(name)
 	}
 	if len(secureVals) == 0 {
 		return
@@ -1270,6 +1383,7 @@ func seedManualCookies(jar http.CookieJar, reqURL *url.URL, req *http.Request) e
 			seeded = append(seeded, &http.Cookie{
 				Name:   c.Name,
 				Value:  c.Value,
+				Quoted: c.Quoted,
 				Path:   "/",
 				Secure: secure,
 			})
@@ -1347,6 +1461,23 @@ func sanitizeHTTPDoError(err error, initialURL *url.URL) error {
 	return err
 }
 
+// withoutHTTPTrace returns a context inheriting cancellation and deadline from
+// ctx without carrying any httptrace.ClientTrace callbacks.
+func withoutHTTPTrace(ctx context.Context) (context.Context, context.CancelFunc) {
+	var base context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		base, cancel = context.WithDeadline(context.Background(), deadline)
+	} else {
+		base, cancel = context.WithCancel(context.Background())
+	}
+	stop := context.AfterFunc(ctx, cancel)
+	return base, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (t *HTTPTask) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialCtx, cancel := t.withRunContext(ctx)
 	defer cancel()
@@ -1370,10 +1501,10 @@ func (t *HTTPTask) dialContext(ctx context.Context, network, addr string) (net.C
 		return nil, err
 	}
 
-	return dialValidatedIPs(dialCtx, dialer, network, port, ips)
+	return t.dialValidatedIPs(dialCtx, dialer, network, port, ips)
 }
 
-func dialValidatedIPs(
+func (t *HTTPTask) dialValidatedIPs(
 	ctx context.Context,
 	dialer *net.Dialer,
 	network, port string,
@@ -1388,47 +1519,58 @@ func dialValidatedIPs(
 		}
 	}
 	if len(v4) == 0 || len(v6) == 0 {
-		return dialIPList(ctx, dialer, network, port, ips)
+		conn, _, _, err := dialIPList(ctx, dialer, network, port, ips)
+		return conn, err
 	}
 
 	// Dual-stack staggered fallback (Happy Eyeballs) across validated address families.
-	dialCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// Strip httptrace from concurrent dial goroutines so attempts cannot race on
+	// shared ConnectStart/ConnectDone fields, then publish the winning attempt once.
+	untracedCtx, cancelUntraced := withoutHTTPTrace(ctx)
+	defer cancelUntraced()
 
 	type dialResult struct {
-		conn net.Conn
-		err  error
+		conn   net.Conn
+		target string
+		cost   time.Duration
+		err    error
 	}
 	results := make(chan dialResult, 2)
 	primaryFailed := make(chan struct{})
 
 	go func() {
-		conn, err := dialIPList(dialCtx, dialer, network, port, v4)
+		conn, target, cost, err := dialIPList(untracedCtx, dialer, network, port, v4)
 		if err != nil {
 			close(primaryFailed)
 		}
-		results <- dialResult{conn: conn, err: err}
+		results <- dialResult{conn: conn, target: target, cost: cost, err: err}
 	}()
 
 	go func() {
 		timer := time.NewTimer(dualStackFallbackWait)
 		defer timer.Stop()
 		select {
-		case <-dialCtx.Done():
-			results <- dialResult{err: dialCtx.Err()}
+		case <-untracedCtx.Done():
+			results <- dialResult{err: untracedCtx.Err()}
 			return
 		case <-primaryFailed:
 		case <-timer.C:
 		}
-		conn, err := dialIPList(dialCtx, dialer, network, port, v6)
-		results <- dialResult{conn: conn, err: err}
+		conn, target, cost, err := dialIPList(untracedCtx, dialer, network, port, v6)
+		results <- dialResult{conn: conn, target: target, cost: cost, err: err}
 	}()
 
 	var firstErr error
 	for i := 0; i < 2; i++ {
 		res := <-results
 		if res.err == nil && res.conn != nil {
-			cancel()
+			cancelUntraced()
+			t.connectionTime = float64(res.cost) / float64(time.Microsecond)
+			if host, _, err := net.SplitHostPort(res.target); err == nil {
+				t.destIP = host
+			} else {
+				t.destIP = res.target
+			}
 			go func(remaining int) {
 				for j := 0; j < remaining; j++ {
 					late := <-results
@@ -1446,25 +1588,53 @@ func dialValidatedIPs(
 	return nil, firstErr
 }
 
+func partialDialDeadline(ctx context.Context, remainingAddrs int) (context.Context, context.CancelFunc) {
+	if remainingAddrs <= 1 {
+		return ctx, func() {}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return ctx, func() {}
+	}
+	share := remaining / time.Duration(remainingAddrs)
+	const minPerAddrTimeout = 2 * time.Second
+	if share < minPerAddrTimeout {
+		if remaining > minPerAddrTimeout {
+			share = minPerAddrTimeout
+		} else {
+			share = remaining
+		}
+	}
+	return context.WithTimeout(ctx, share)
+}
+
 func dialIPList(
 	ctx context.Context,
 	dialer *net.Dialer,
 	network, port string,
 	ips []net.IPAddr,
-) (net.Conn, error) {
+) (net.Conn, string, time.Duration, error) {
 	var lastErr error
-	for _, ipAddr := range ips {
+	for i, ipAddr := range ips {
 		target := net.JoinHostPort(ipAddr.String(), port)
-		conn, err := dialer.DialContext(ctx, network, target)
+		attemptCtx, cancelAttempt := partialDialDeadline(ctx, len(ips)-i)
+		start := time.Now()
+		conn, err := dialer.DialContext(attemptCtx, network, target)
+		cost := time.Since(start)
+		cancelAttempt()
 		if err == nil {
-			return conn, nil
+			return conn, target, cost, nil
 		}
 		lastErr = err
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, "", 0, ctx.Err()
 		}
 	}
-	return nil, lastErr
+	return nil, "", 0, lastErr
 }
 
 func (t *HTTPTask) resolveAndValidateIPs(
@@ -1485,8 +1655,10 @@ func (t *HTTPTask) resolveAndValidateIPs(
 	if trace != nil && trace.DNSStart != nil {
 		trace.DNSStart(httptrace.DNSStartInfo{Host: host})
 	}
+	lookupCtx, cancelLookup := withoutHTTPTrace(ctx)
 	resolveStart := time.Now()
-	ips, err := t.lookupIPAddr(ctx, host)
+	ips, err := t.lookupIPAddr(lookupCtx, host)
+	cancelLookup()
 	if trace != nil && trace.DNSDone != nil {
 		trace.DNSDone(httptrace.DNSDoneInfo{Addrs: ips, Err: err})
 	} else if t.protocol == ProtocolHTTP3 {
@@ -1750,11 +1922,16 @@ func (t *HTTPTask) renderAdvanceOptions(task *HTTPTask, fm template.FuncMap) err
 }
 
 func (t *HTTPTask) renderRequestBody(requestBody *HTTPOptBody, fm template.FuncMap) error {
+	t.bodyHasSecureVar = false
 	if requestBody == nil {
 		return nil
 	}
+	secureNames := t.secureVarNames()
 
 	// body
+	if templateUsesSecureVar(requestBody.Body, secureNames) {
+		t.bodyHasSecureVar = true
+	}
 	if text, err := t.GetParsedString(requestBody.Body, fm); err != nil {
 		return fmt.Errorf("render request body failed: %w", err)
 	} else {
@@ -1766,6 +1943,9 @@ func (t *HTTPTask) renderRequestBody(requestBody *HTTPOptBody, fm template.FuncM
 
 	// form
 	for k, v := range requestBody.Form {
+		if templateUsesSecureVar(k, secureNames) || templateUsesSecureVar(v, secureNames) {
+			t.bodyHasSecureVar = true
+		}
 		key, err := t.GetParsedString(k, fm)
 		if err != nil {
 			return fmt.Errorf("render form failed: %w", err)
@@ -1819,12 +1999,31 @@ func (t *Task) renderRequestHeaders(headers map[string]string, fm template.FuncM
 }
 
 func (t *HTTPTask) renderRequestOptions(requestOpt *HTTPOptRequest, fm template.FuncMap) error {
+	t.secureHeaderNames = nil
 	if requestOpt != nil {
 		headers, err := t.renderRequestHeaders(requestOpt.Headers, fm)
 		if err != nil {
 			return err
 		}
 		t.AdvanceOptions.RequestOptions.Headers = headers
+
+		if secureNames := t.secureVarNames(); len(secureNames) > 0 {
+			for rawKey, rawVal := range requestOpt.Headers {
+				if !templateUsesSecureVar(rawKey, secureNames) && !templateUsesSecureVar(rawVal, secureNames) {
+					continue
+				}
+				name := rawKey
+				if strings.Contains(rawKey, "{{") {
+					if parsedName, parseErr := t.GetParsedString(rawKey, fm); parseErr == nil {
+						name = parsedName
+					}
+				}
+				if t.secureHeaderNames == nil {
+					t.secureHeaderNames = make(map[string]struct{})
+				}
+				t.secureHeaderNames[http.CanonicalHeaderKey(name)] = struct{}{}
+			}
+		}
 
 		// cookies
 		if text, err := t.GetParsedString(requestOpt.Cookies, fm); err != nil {

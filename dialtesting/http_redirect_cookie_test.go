@@ -442,6 +442,10 @@ func TestHTTPRedirectSecurityPolicies(t *testing.T) {
 			PersistCookies: true,
 		}, "200")
 		require.NoError(t, task.CheckTask())
+		task.proxyFunc = nil
+		if tr, ok := task.cli.Transport.(*http.Transport); ok {
+			tr.Proxy = nil
+		}
 
 		task.setLookupIPAddrFn(func(ctx context.Context, host string) ([]net.IPAddr, error) {
 			if lookupCalls.Add(1) == 1 {
@@ -872,6 +876,10 @@ func TestHTTPRedirectCodexHardeningCases(t *testing.T) {
 			PersistCookies: true,
 		}, "200")
 		require.NoError(t, task.CheckTask())
+		task.proxyFunc = nil
+		if tr, ok := task.cli.Transport.(*http.Transport); ok {
+			tr.Proxy = nil
+		}
 		task.SetResolvedIPValidator(func(ctx context.Context, ip net.IP) error { return nil })
 		task.setLookupIPAddrFn(func(ctx context.Context, host string) ([]net.IPAddr, error) {
 			return nil, &net.DNSError{
@@ -942,5 +950,93 @@ func TestHTTPRedirectCodexHardeningCases(t *testing.T) {
 		assert.Equal(t, "FAIL", tags["status"])
 		assert.Contains(t, fields["fail_reason"], deniedMsg)
 		assert.Equal(t, int32(0), hop2Hits.Load())
+	})
+
+	t.Run("cross-origin 307 rejects secret-bearing request body and strips Referer", func(t *testing.T) {
+		var destHits atomic.Int32
+		destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			destHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer destSrv.Close()
+		destURL, err := url.Parse(destSrv.URL)
+		require.NoError(t, err)
+
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			http.Redirect(w, r, "http://localhost:"+destURL.Port()+"/dest", http.StatusTemporaryRedirect)
+		}))
+		defer originSrv.Close()
+
+		task := &HTTPTask{
+			Task: &Task{
+				ExternalID: cliutils.XID("dtst_"),
+				Name:       t.Name(),
+				Region:     "test",
+				Frequency:  "1m",
+				ConfigVars: []*ConfigVar{{Name: "API_SECRET", Value: "super-secret-body", Secure: true}},
+			},
+			URL:    originSrv.URL + "/submit?sessionId=secret-q",
+			Method: http.MethodPost,
+			AdvanceOptions: &HTTPAdvanceOption{
+				RequestTimeout: "5s",
+				RequestOptions: &HTTPOptRequest{
+					FollowRedirect: true,
+					PersistCookies: true,
+				},
+				RequestBody: &HTTPOptBody{
+					BodyType: "text/plain",
+					Body:     "token={{API_SECRET}}",
+				},
+			},
+			SuccessWhen: []*HTTPSuccess{
+				{StatusCode: []*SuccessOption{{Is: "200"}}},
+			},
+		}
+		_, err = NewTask("", task)
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		tags, fields := task.GetResults()
+		assert.Equal(t, "FAIL", tags["status"])
+		assert.Contains(t, fields["fail_reason"], "secret-bearing request body")
+		assert.Equal(t, int32(0), destHits.Load())
+	})
+
+	t.Run("strips transformed secure header and Referer on cross-origin redirect and preserves quoted manual cookie", func(t *testing.T) {
+		var hop1RawCookie, destEncodedHdr, destReferer string
+		destSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			destEncodedHdr = r.Header.Get("X-Encoded")
+			destReferer = r.Header.Get("Referer")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer destSrv.Close()
+		destURL, err := url.Parse(destSrv.URL)
+		require.NoError(t, err)
+
+		originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hop1RawCookie = r.Header.Get("Cookie")
+			http.Redirect(w, r, "http://localhost:"+destURL.Port()+"/dest", http.StatusFound)
+		}))
+		defer originSrv.Close()
+
+		task := newTestHTTPTask(t, originSrv.URL+"/start?sessionId=secret-query", http.MethodGet, &HTTPOptRequest{
+			FollowRedirect: true,
+			PersistCookies: true,
+			Cookies:        `sid="quoted-val"`,
+			Headers: map[string]string{
+				"X-Encoded": `{{printf "%x" API_SECRET}}`,
+			},
+		}, "200")
+		task.ConfigVars = []*ConfigVar{{Name: "API_SECRET", Value: "raw-secret", Secure: true}}
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		tags, _ := task.GetResults()
+		assert.Equal(t, "OK", tags["status"])
+		assert.Equal(t, `sid="quoted-val"`, hop1RawCookie)
+		assert.Empty(t, destEncodedHdr)
+		assert.Empty(t, destReferer)
 	})
 }
