@@ -6,8 +6,10 @@
 package dialtesting
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"sort"
@@ -20,7 +22,7 @@ const sharedFailure = "dialtesting request failed"
 // Use the saved task for configuration, including computed templates that
 // cannot be reconstructed by replacing the final variable value.
 func (t *Task) protectResult(tags map[string]string, fields map[string]any, strictShared bool) {
-	scrub := t.sharedRedactor()
+	scrub, maxFormLen := t.sharedRedactorWithMaxLen()
 	var raw map[string]any
 	if json.Unmarshal([]byte(t.getRawTask()), &raw) != nil || raw == nil {
 		raw = map[string]any{}
@@ -70,14 +72,14 @@ func (t *Task) protectResult(tags map[string]string, fields map[string]any, stri
 			continue
 		}
 		switch key {
-		case "task", "config_vars", "connection_status", "tls_version", "error_code", "failure_type":
+		case "task", "config_vars", "connection_status", "tls_version", "error_code", "failure_type", "browser_run_id":
 			continue
 		case "fail_reason":
 			if sanitizedReason != "" {
 				fields[key] = sanitizedReason
 			}
 		case "message":
-			fields[key] = t.sharedMessage(raw, tags, fields, text, sanitizedReason, strictShared, scrub)
+			fields[key] = t.sharedMessage(raw, tags, fields, text, sanitizedReason, strictShared, scrub, maxFormLen)
 		case "sent_message":
 			fields[key], _ = raw["message"].(string)
 		case "response_message":
@@ -136,6 +138,7 @@ func (t *Task) sharedMessage(
 	sanitizedReason string,
 	strictShared bool,
 	scrub *strings.Replacer,
+	maxFormLen int,
 ) string {
 	message := map[string]any{"status": tags["status"]}
 	switch t.child.(type) {
@@ -167,13 +170,9 @@ func (t *Task) sharedMessage(
 		message["request_body"] = body
 		notSave := httpTask.AdvanceOptions != nil && httpTask.AdvanceOptions.Secret != nil && httpTask.AdvanceOptions.Secret.NoSaveResponseBody
 		if !strictShared && tags["status"] == "FAIL" && !notSave && httpTask.resp != nil {
-			// Scrub raw response body before MaxBodySize truncation so credentials
-			// cannot straddle the cut boundary.
-			respBody := scrub.Replace(string(httpTask.respBody))
-			if len(respBody) > MaxBodySize {
-				respBody = strings.ToValidUTF8(respBody[:MaxBodySize], "") + "..."
-			}
-			message["response_body"] = respBody
+			// Scrub bounded prefix of respBody up to MaxBodySize so credentials
+			// cannot straddle the cut boundary and large bodies avoid full copy/scan.
+			message["response_body"] = scrubTruncateBytes(scrub, maxFormLen, httpTask.respBody, MaxBodySize)
 			respHeader := make(map[string][]string, len(httpTask.resp.Header))
 			for k, vals := range httpTask.resp.Header {
 				scrubbedVals := make([]string, len(vals))
@@ -330,7 +329,7 @@ func sanitizeSharedConfig(obj map[string]any, scrub *strings.Replacer) {
 
 func (t *Task) secureValues() []string {
 	var values []string
-	varGroups := [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars, t.runExtractedVars}
+	varGroups := t.configVarGroups()
 	if multi, ok := t.child.(*MultiTask); ok {
 		varGroups = append(varGroups, multi.stepSecureInlineVars())
 	}
@@ -378,6 +377,11 @@ func (t *Task) secureScalarSet() map[string]struct{} {
 }
 
 func (t *Task) sharedRedactor() *strings.Replacer {
+	scrub, _ := t.sharedRedactorWithMaxLen()
+	return scrub
+}
+
+func (t *Task) sharedRedactorWithMaxLen() (*strings.Replacer, int) {
 	values := t.secureValues()
 	const placeholder = "[redacted]"
 	seen := map[string]struct{}{placeholder: {}}
@@ -414,7 +418,89 @@ func (t *Task) sharedRedactor() *strings.Replacer {
 	for _, form := range forms {
 		pairs = append(pairs, form, placeholder)
 	}
-	return strings.NewReplacer(pairs...)
+	return strings.NewReplacer(pairs...), len(forms[0])
+}
+
+var errScrubLimit = errors.New("scrub limit reached")
+
+type limitedScrubWriter struct {
+	buf       bytes.Buffer
+	limit     int
+	stopAt    int
+	total     int
+	truncated bool
+}
+
+func (w *limitedScrubWriter) appendChunk(n int, write func(int)) (int, error) {
+	if n == 0 {
+		return 0, nil
+	}
+	if w.buf.Len() < w.limit {
+		take := min(n, w.limit-w.buf.Len())
+		write(take)
+		if take < n {
+			w.truncated = true
+		}
+	} else {
+		w.truncated = true
+	}
+	w.total += n
+	if w.total >= w.stopAt {
+		return n, errScrubLimit
+	}
+	return n, nil
+}
+
+func (w *limitedScrubWriter) Write(p []byte) (int, error) {
+	return w.appendChunk(len(p), func(take int) {
+		w.buf.Write(p[:take])
+	})
+}
+
+func (w *limitedScrubWriter) WriteString(s string) (int, error) {
+	return w.appendChunk(len(s), func(take int) {
+		w.buf.WriteString(s[:take])
+	})
+}
+
+func scrubTruncateBytes(scrub *strings.Replacer, maxFormLen int, raw []byte, limit int) string {
+	if limit <= 0 || len(raw) == 0 {
+		return ""
+	}
+	const placeholderLen = len("[redacted]")
+	if maxFormLen < placeholderLen {
+		maxFormLen = placeholderLen
+	}
+	tailMargin := 0
+	if maxFormLen > placeholderLen {
+		tailMargin = (maxFormLen - 1) * placeholderLen
+	}
+	windowLen := limit + maxFormLen + tailMargin
+	if windowLen <= 0 || windowLen > len(raw) {
+		windowLen = len(raw)
+	}
+	for {
+		cut := windowLen < len(raw)
+		stopAt := limit + 1
+		if cut && tailMargin > 0 {
+			stopAt = limit + tailMargin + 1
+		}
+		w := &limitedScrubWriter{limit: limit, stopAt: stopAt}
+		w.buf.Grow(min(windowLen, limit))
+		_, _ = scrub.WriteString(w, string(raw[:windowLen]))
+		if !cut || w.total >= stopAt || (w.truncated && w.buf.Len() == limit && bytes.Equal(w.buf.Bytes(), raw[:limit])) {
+			out := w.buf.String()
+			if w.truncated {
+				return strings.ToValidUTF8(out, "") + "..."
+			}
+			return out
+		}
+		next := windowLen * 2
+		if next <= windowLen || next > len(raw) {
+			next = len(raw)
+		}
+		windowLen = next
+	}
 }
 
 func formatExtractedSecret(value any) string {
@@ -540,6 +626,15 @@ func scrubResultValueWithMode(value any, scrub *strings.Replacer, strictShared, 
 			delete(v, "value")
 		}
 		for key, item := range v {
+			if key == "browser_run_id" {
+				continue
+			}
+			if !strictShared {
+				switch key {
+				case "screenshot", "started_at", "ended_at":
+					continue
+				}
+			}
 			if preserveDNSEnums {
 				switch key {
 				case "status", "error_code", "rcode", "type", "operator", "query_type", "record_type":

@@ -647,7 +647,7 @@ result:
 		var urlErr *url.Error
 		if t.hasSecureValue() && t.rawTask != nil && t.rawTask.URL != "" && t.rawTask.URL != t.URL && errors.As(err, &urlErr) {
 			sanitized := *urlErr
-			sanitized.URL = t.rawTask.URL
+			sanitized.URL = redactURLUserinfoPassword(t.rawTask.URL)
 			t.reqError = sanitized.Error()
 		} else {
 			t.reqError = err.Error()
@@ -655,6 +655,57 @@ result:
 	}
 
 	return nil
+}
+
+// redactURLUserinfoPassword masks any password component in URL authority
+// without altering template placeholders in the rest of the URL.
+func redactURLUserinfoPassword(rawURL string) string {
+	schemeEnd := strings.Index(rawURL, "://")
+	if schemeEnd < 0 {
+		return rawURL
+	}
+	authStart := schemeEnd + 3
+	rest := rawURL[authStart:]
+
+	authEnd := len(rest)
+	at := -1
+	for i := 0; i < len(rest); i++ {
+		if strings.HasPrefix(rest[i:], "{{") {
+			if end := strings.Index(rest[i+2:], "}}"); end >= 0 {
+				i += end + 3
+				continue
+			}
+		}
+		if rest[i] == '/' || rest[i] == '?' || rest[i] == '#' {
+			authEnd = i
+			break
+		}
+		if rest[i] == '@' {
+			at = i
+		}
+	}
+	if at < 0 || at >= authEnd {
+		return rawURL
+	}
+
+	userinfo := rest[:at]
+	colon := -1
+	for i := 0; i < len(userinfo); i++ {
+		if strings.HasPrefix(userinfo[i:], "{{") {
+			if end := strings.Index(userinfo[i+2:], "}}"); end >= 0 {
+				i += end + 3
+				continue
+			}
+		}
+		if userinfo[i] == ':' {
+			colon = i
+			break
+		}
+	}
+	if colon < 0 {
+		return rawURL
+	}
+	return rawURL[:authStart+colon+1] + "xxxxx" + rawURL[authStart+at:]
 }
 
 func (t *HTTPTask) getRequestBody() (io.Reader, error) {
@@ -1157,7 +1208,7 @@ func (t *HTTPTask) secureVarNames() map[string]struct{} {
 		return nil
 	}
 	names := make(map[string]struct{})
-	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars} {
+	for _, vars := range t.configVarGroups() {
 		for _, v := range vars {
 			if v == nil || v.Name == "" {
 				continue
@@ -1238,7 +1289,7 @@ func (t *HTTPTask) secureHeaderValues() []string {
 		return nil
 	}
 	var values []string
-	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars} {
+	for _, vars := range t.configVarGroups() {
 		for _, v := range vars {
 			if v == nil {
 				continue
