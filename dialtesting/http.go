@@ -666,17 +666,42 @@ func redactURLUserinfoPassword(rawURL string) string {
 	}
 	authStart := schemeEnd + 3
 	rest := rawURL[authStart:]
-	authEnd := strings.IndexAny(rest, "/?#")
-	authority := rest
-	if authEnd >= 0 {
-		authority = rest[:authEnd]
+
+	authEnd := len(rest)
+	at := -1
+	for i := 0; i < len(rest); i++ {
+		if strings.HasPrefix(rest[i:], "{{") {
+			if end := strings.Index(rest[i+2:], "}}"); end >= 0 {
+				i += end + 3
+				continue
+			}
+		}
+		if rest[i] == '/' || rest[i] == '?' || rest[i] == '#' {
+			authEnd = i
+			break
+		}
+		if rest[i] == '@' {
+			at = i
+		}
 	}
-	at := strings.LastIndexByte(authority, '@')
-	if at < 0 {
+	if at < 0 || at >= authEnd {
 		return rawURL
 	}
-	userinfo := authority[:at]
-	colon := strings.IndexByte(userinfo, ':')
+
+	userinfo := rest[:at]
+	colon := -1
+	for i := 0; i < len(userinfo); i++ {
+		if strings.HasPrefix(userinfo[i:], "{{") {
+			if end := strings.Index(userinfo[i+2:], "}}"); end >= 0 {
+				i += end + 3
+				continue
+			}
+		}
+		if userinfo[i] == ':' {
+			colon = i
+			break
+		}
+	}
 	if colon < 0 {
 		return rawURL
 	}
@@ -1183,7 +1208,7 @@ func (t *HTTPTask) secureVarNames() map[string]struct{} {
 		return nil
 	}
 	names := make(map[string]struct{})
-	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars} {
+	for _, vars := range t.configVarGroups() {
 		for _, v := range vars {
 			if v == nil || v.Name == "" {
 				continue
@@ -1264,7 +1289,7 @@ func (t *HTTPTask) secureHeaderValues() []string {
 		return nil
 	}
 	var values []string
-	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars} {
+	for _, vars := range t.configVarGroups() {
 		for _, v := range vars {
 			if v == nil {
 				continue

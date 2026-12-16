@@ -164,11 +164,15 @@ func (t *Task) hasSecureSharedValue() bool {
 	return false
 }
 
+func (t *Task) configVarGroups() [][]*ConfigVar {
+	return [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars, t.runExtractedVars}
+}
+
 func (t *Task) hasSecureInlineValue() bool {
 	if t == nil {
 		return false
 	}
-	for _, vars := range [][]*ConfigVar{t.ConfigVars, t.CustomVars, t.ExtractedVars, t.runExtractedVars} {
+	for _, vars := range t.configVarGroups() {
 		for _, v := range vars {
 			if v != nil && !(v.Type == TypeVariableGlobal && v.ID != "") && v.Secure && v.Value != "" {
 				return true
@@ -183,6 +187,11 @@ func (t *Task) hasSecureInlineValue() bool {
 
 func (t *Task) hasSecureValue() bool {
 	return t.hasSecureSharedValue() || t.hasSecureInlineValue()
+}
+
+// HasSecureValue reports whether the task carries any secure shared or inline variable value.
+func (t *Task) HasSecureValue() bool {
+	return t.hasSecureValue()
 }
 
 func (t *Task) safeSharedError(err error) error {

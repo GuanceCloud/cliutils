@@ -738,6 +738,8 @@ func TestInlineSecureReviewRegressions(t *testing.T) {
 	t.Run("http url error masks literal userinfo password alongside inline secret", func(t *testing.T) {
 		require.Equal(t, "http://user:xxxxx@host:8080/{{SEC}}", redactURLUserinfoPassword("http://user:literalpass@host:8080/{{SEC}}"))
 		require.Equal(t, "http://user:xxxxx@{{HOST}}:{{PORT}}/path", redactURLUserinfoPassword("http://user:p@ss@{{HOST}}:{{PORT}}/path"))
+		require.Equal(t, `http://{{urlencode "team/user"}}:xxxxx@host/{{SEC}}`, redactURLUserinfoPassword(`http://{{urlencode "team/user"}}:literalpass@host/{{SEC}}`))
+		require.Equal(t, `http://{{printf "%s:%s" "a" "b"}}:xxxxx@host/{{SEC}}`, redactURLUserinfoPassword(`http://{{printf "%s:%s" "a" "b"}}:literalpass@host/{{SEC}}`))
 		require.Equal(t, "http://user@host/path", redactURLUserinfoPassword("http://user@host/path"))
 		require.Equal(t, "http://host/path?email=a:b@c.com", redactURLUserinfoPassword("http://host/path?email=a:b@c.com"))
 
@@ -789,17 +791,17 @@ func TestInlineSecureReviewRegressions(t *testing.T) {
 		httpTask.resp = &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}}
 		httpTask.respBody = bytes.Repeat([]byte("0"), 1<<20)
 
-		scrub := httpTask.sharedRedactor()
+		scrub, maxFormLen := httpTask.sharedRedactorWithMaxLen()
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		truncated := scrubTruncate(scrub, string(httpTask.respBody), MaxBodySize)
+		truncated := scrubTruncateBytes(scrub, maxFormLen, httpTask.respBody, MaxBodySize)
 		runtime.ReadMemStats(&after)
 		require.LessOrEqual(t, len(truncated), MaxBodySize+3)
 		require.True(t, strings.HasSuffix(truncated, "..."))
 		require.NotContains(t, truncated, "0")
-		// Bounded well below the ~70 MB full-expansion cost (raw string + 10 KiB buffer).
-		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(4<<20))
+		// Only a bounded window around MaxBodySize is copied and scrubbed.
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(512<<10))
 
 		_, fields := task.GetResults()
 		var msg map[string]any
@@ -808,20 +810,33 @@ func TestInlineSecureReviewRegressions(t *testing.T) {
 		require.LessOrEqual(t, len(respBody), MaxBodySize+3)
 		require.NotContains(t, respBody, "0")
 
-		// 2. Boundary-straddling secret across MaxBodySize.
-		const boundarySecret = "BOUNDARY_SECRET_TOKEN_XYZ"
-		straddleBody := strings.Repeat("a", MaxBodySize-5) + boundarySecret + "tail"
-		straddleTask := &Task{ConfigVars: []*ConfigVar{{Name: "S", Value: boundarySecret, Secure: true}}}
-		straddleOut := scrubTruncate(straddleTask.sharedRedactor(), straddleBody, MaxBodySize)
-		require.NotContains(t, straddleOut, "BOUNDARY")
-		require.NotContains(t, straddleOut, boundarySecret)
-		require.LessOrEqual(t, len(straddleOut), MaxBodySize+3)
+		// 2. Large non-matching 8 MiB response avoids copying/scanning the full body.
+		largeCleanBody := bytes.Repeat([]byte("x"), 8<<20)
+		cleanTask := &Task{ConfigVars: []*ConfigVar{{Name: "S", Value: "super-secret-value-12345", Secure: true}}}
+		cleanScrub, cleanMax := cleanTask.sharedRedactorWithMaxLen()
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		cleanOut := scrubTruncateBytes(cleanScrub, cleanMax, largeCleanBody, MaxBodySize)
+		runtime.ReadMemStats(&after)
+		require.Equal(t, strings.Repeat("x", MaxBodySize)+"...", cleanOut)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(512<<10))
 
-		// 3. Shrinking case: repeated long secret beyond MaxBodySize leaves no partial leak.
+		// 3. Boundary-straddling secret across MaxBodySize (check 5-byte exposed prefix).
+		const boundarySecret = "BOUNDARY_SECRET_TOKEN_XYZ"
+		straddleBody := append(bytes.Repeat([]byte("a"), MaxBodySize-5), []byte(boundarySecret+"tail")...)
+		straddleTask := &Task{ConfigVars: []*ConfigVar{{Name: "S", Value: boundarySecret, Secure: true}}}
+		straddleScrub, straddleMax := straddleTask.sharedRedactorWithMaxLen()
+		straddleOut := scrubTruncateBytes(straddleScrub, straddleMax, straddleBody, MaxBodySize)
+		require.NotContains(t, straddleOut, boundarySecret[:5])
+		require.NotContains(t, straddleOut, boundarySecret)
+		require.Equal(t, strings.Repeat("a", MaxBodySize-5)+"[reda...", straddleOut)
+
+		// 4. Shrinking case: repeated long secret beyond MaxBodySize leaves no partial leak.
 		longSecret := strings.Repeat("S", 100)
-		shrinkBody := strings.Repeat(longSecret, 200)
+		shrinkBody := bytes.Repeat([]byte(longSecret), 200)
 		shrinkTask := &Task{ConfigVars: []*ConfigVar{{Name: "L", Value: longSecret, Secure: true}}}
-		shrinkOut := scrubTruncate(shrinkTask.sharedRedactor(), shrinkBody, MaxBodySize)
+		shrinkScrub, shrinkMax := shrinkTask.sharedRedactorWithMaxLen()
+		shrinkOut := scrubTruncateBytes(shrinkScrub, shrinkMax, shrinkBody, MaxBodySize)
 		require.NotContains(t, shrinkOut, "SSS")
 		require.Equal(t, strings.Repeat("[redacted]", 200), shrinkOut)
 	})
@@ -883,5 +898,121 @@ func TestInlineSecureReviewRegressions(t *testing.T) {
 		require.Equal(t, "2026-12-16T01:02:03Z", retries[0]["started_at"])
 		require.Equal(t, "2026-12-16T01:02:04Z", retries[0]["ended_at"])
 		require.NotContains(t, retries[0]["fail_reason"], "1")
+	})
+
+	t.Run("browser strict shared secret preserves retry browser_run_id while deleting screenshot", func(t *testing.T) {
+		task := &BrowserTask{
+			Task: &Task{
+				Name: "browser-shared-short",
+				ConfigVars: []*ConfigVar{
+					{ID: "v-4", Name: "DIGIT", Type: TypeVariableGlobal, Secure: true},
+				},
+				globalVars: map[string]Variable{
+					"v-4": {Value: "4", Secure: true},
+				},
+			},
+			result: browserDialRun{
+				RunID:      "550e8400-e29b-41d4-a716-446655440000",
+				Status:     "fail",
+				FailReason: "failed 4",
+				Steps: []browserDialStep{
+					{
+						Seq:        1,
+						Name:       "step-1",
+						Status:     "fail",
+						Screenshot: "/tmp/550e8400/step-1.png",
+					},
+				},
+				RetryRecords: []browserRetryRecord{
+					{
+						Attempt:      1,
+						BrowserRunID: "550e8400-e29b-41d4-a716-446655440000",
+						Status:       "fail",
+						FailReason:   "failed 4",
+					},
+				},
+			},
+		}
+		task.child = task
+
+		_, fields := task.GetResults()
+		require.Equal(t, "550e8400-e29b-41d4-a716-446655440000", fields["browser_run_id"])
+		var steps []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fields["steps"].(string)), &steps))
+		_, hasScreenshot := steps[0]["screenshot"]
+		require.False(t, hasScreenshot)
+
+		var retries []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fields["retry_records"].(string)), &retries))
+		require.Equal(t, fields["browser_run_id"], retries[0]["browser_run_id"])
+		require.Equal(t, sharedFailure, retries[0]["fail_reason"])
+	})
+
+	t.Run("multi step runExtractedVars are protected on cross-origin redirect", func(t *testing.T) {
+		const secret = "step-extracted-redirect-secret"
+		var leakedHeader, leakedBody string
+		targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			leakedHeader = r.Header.Get("X-Step-Secret")
+			body, _ := io.ReadAll(r.Body)
+			leakedBody = string(body)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer targetServer.Close()
+
+		originServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/s1":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"tok":"` + secret + `"}`))
+			default:
+				http.Redirect(w, r, targetServer.URL+"/dest", http.StatusTemporaryRedirect)
+			}
+		}))
+		defer originServer.Close()
+
+		s1 := resultJSON(&HTTPTask{
+			URL:        originServer.URL + "/s1",
+			Method:     "GET",
+			PostScript: `d = load_json(response["body"]); vars["tok"] = d["tok"]; result["is_failed"] = false`,
+		})
+		s2 := resultJSON(&HTTPTask{
+			URL:    originServer.URL + "/s2",
+			Method: "POST",
+			AdvanceOptions: &HTTPAdvanceOption{
+				RequestOptions: &HTTPOptRequest{
+					FollowRedirect: true,
+					Headers:        map[string]string{"X-Step-Secret": "{{TOK}}"},
+				},
+				RequestBody: &HTTPOptBody{
+					BodyType: "text/plain",
+					Body:     "token={{TOK}}",
+				},
+			},
+			SuccessWhen: []*HTTPSuccess{{StatusCode: []*SuccessOption{{Is: "200"}}}},
+		})
+		multi := &MultiTask{
+			Task: &Task{},
+			Steps: []*MultiStep{
+				{
+					Type:          stepTypeHTTP,
+					TaskString:    s1,
+					ExtractedVars: []MultiExtractedVar{{Name: "TOK", Field: "tok", Secure: true}},
+				},
+				{
+					Type:       stepTypeHTTP,
+					TaskString: s2,
+				},
+			},
+		}
+		task, err := NewTask("", multi)
+		require.NoError(t, err)
+		require.NoError(t, task.RenderTemplateAndInit(nil))
+		require.NoError(t, task.Run())
+
+		require.Empty(t, leakedHeader)
+		require.Empty(t, leakedBody)
+		tags, fields := task.GetResults()
+		require.Equal(t, "FAIL", tags["status"])
+		require.NotContains(t, resultJSON([]any{tags, fields}), secret)
 	})
 }
