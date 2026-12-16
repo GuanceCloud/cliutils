@@ -590,7 +590,7 @@ func (t *GRPCTask) run() error {
 		t.reqError = err.Error()
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(baseCtx, t.timeout)
+	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(baseCtx, nil), t.timeout)
 	defer cancel()
 
 	dialOpts := []grpc.DialOption{

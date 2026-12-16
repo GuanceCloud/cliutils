@@ -289,6 +289,8 @@ func (t *WebsocketTask) clear() {
 	t.reqCost = 0
 	t.reqDNSCost = 0
 	t.reqError = ""
+	t.resp = nil
+	t.responseMessage = ""
 	t.sslCertNotBefore = 0
 	t.sslCertNotAfter = 0
 }
@@ -375,7 +377,7 @@ func (t *WebsocketTask) run() error {
 		conn, err := (&net.Dialer{}).DialContext(dialCtx, network, dialTarget)
 		if err == nil {
 			stopDialCancel = context.AfterFunc(ctx, func() {
-				_ = conn.SetDeadline(time.Now())
+				_ = conn.Close()
 			})
 		}
 		return conn, err
@@ -432,7 +434,7 @@ func (t *WebsocketTask) getMessage(ctx context.Context, c *websocket.Conn) {
 		}
 		stopCancel := context.AfterFunc(ctx, func() {
 			if uc := c.UnderlyingConn(); uc != nil {
-				_ = uc.SetDeadline(time.Now())
+				_ = uc.Close()
 			}
 		})
 		defer stopCancel()
