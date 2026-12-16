@@ -6,6 +6,7 @@
 package dialtesting
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -197,6 +198,9 @@ func (t *Task) HasSecureValue() bool {
 func (t *Task) safeSharedError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if err == context.Canceled || err == context.DeadlineExceeded {
+		return err
 	}
 	if t.hasSecureSharedValue() {
 		if safe := safeSharedFailure(err.Error()); safe != sharedFailure {

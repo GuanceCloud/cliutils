@@ -64,6 +64,7 @@ type MultiTask struct {
 	extractedVars     []MultiExtractedVar
 	lastStep          int
 	lastHTTPStep      int
+	runCanceledErr    error
 	runtimePolicy     *httpRuntimePolicy
 }
 
@@ -101,24 +102,69 @@ func (t *MultiTask) SetDisableRedirect(disabled bool) {
 	p.mu.Unlock()
 }
 
-func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask) {
+// SetRunContext binds an optional parent context to constrain MultiTask wait
+// steps, retry backoff intervals, and child HTTP step execution.
+func (t *MultiTask) SetRunContext(ctx context.Context) {
+	p := t.ensureRuntimePolicy()
+	p.mu.Lock()
+	p.parentRunCtx = ctx
+	p.mu.Unlock()
+}
+
+func (t *MultiTask) getParentRunContext() context.Context {
+	p := t.loadRuntimePolicy()
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.parentRunCtx
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		if ctx != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+	if ctx == nil {
+		time.Sleep(d)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (t *MultiTask) applyRuntimePolicyToStep(httpTask *HTTPTask, runCtx context.Context) {
 	if httpTask == nil {
 		return
 	}
 	p := t.loadRuntimePolicy()
-	if p == nil {
-		return
-	}
-	p.mu.RLock()
-	validator := p.resolvedIPValidator
-	disableRedirect := p.disableRedirect
-	p.mu.RUnlock()
+	if p != nil {
+		p.mu.RLock()
+		validator := p.resolvedIPValidator
+		disableRedirect := p.disableRedirect
+		p.mu.RUnlock()
 
-	if validator != nil {
-		httpTask.SetResolvedIPValidator(validator)
+		if validator != nil {
+			httpTask.SetResolvedIPValidator(validator)
+		}
+		if disableRedirect {
+			httpTask.SetDisableRedirect(true)
+		}
 	}
-	if disableRedirect {
-		httpTask.SetDisableRedirect(true)
+	if runCtx != nil {
+		httpTask.SetRunContext(runCtx)
 	}
 }
 
@@ -130,6 +176,7 @@ func (t *MultiTask) clear() {
 	t.postScriptVarsSet = false
 	t.lastStep = -1
 	t.lastHTTPStep = -1
+	t.runCanceledErr = nil
 
 	for _, step := range t.Steps {
 		step.result = nil
@@ -191,7 +238,11 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 		tags[k] = v
 	}
 
-	if t.lastHTTPStep > -1 {
+	if t.runCanceledErr != nil {
+		tags["status"] = "FAIL"
+		fields["success"] = -1
+		fields["fail_reason"] = t.runCanceledErr.Error()
+	} else if t.lastHTTPStep > -1 {
 		step := t.Steps[t.lastHTTPStep]
 		if step.result != nil {
 			if step.result["status"] == "OK" {
@@ -258,7 +309,7 @@ func (t *MultiTask) getResults() (tags map[string]string, fields map[string]inte
 	return tags, fields
 }
 
-func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error) {
+func (t *MultiTask) runHTTPStep(step *MultiStep, runCtx context.Context) (map[string]interface{}, error) {
 	var err error
 	var task ITask
 	runCount := 0
@@ -278,6 +329,11 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 	}
 
 	for runCount < maxCount {
+		if runCtx != nil {
+			if ctxErr := runCtx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+		}
 		result = map[string]any{}
 		httpTask := &HTTPTask{}
 		task, err = NewTask(step.TaskString, httpTask)
@@ -288,7 +344,7 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		if t.beforeRun != nil {
 			task.SetBeforeRun(t.beforeRun)
 		}
-		t.applyRuntimePolicyToStep(httpTask)
+		t.applyRuntimePolicyToStep(httpTask, runCtx)
 		task.SetOption(t.GetOption())
 		for _, v := range t.extractedVars {
 			task.AddExtractedVar(&ConfigVar{
@@ -381,7 +437,9 @@ func (t *MultiTask) runHTTPStep(step *MultiStep) (map[string]interface{}, error)
 		}
 
 		runCount++
-		time.Sleep(interval)
+		if sleepErr := sleepWithContext(runCtx, interval); sleepErr != nil {
+			return result, sleepErr
+		}
 	}
 
 	if err == nil {
@@ -400,9 +458,19 @@ func (t *MultiTask) run() error {
 	now := time.Now()
 	lastStep := -1     // last step which is run
 	lastHTTPStep := -1 // last step which is not wait
+	runCtx := t.getParentRunContext()
 
 	isLastStepFailed := false
 	for i, step := range t.Steps {
+		if runCtx != nil {
+			if ctxErr := runCtx.Err(); ctxErr != nil {
+				t.duration = time.Since(now)
+				t.lastStep = lastStep
+				t.lastHTTPStep = lastHTTPStep
+				t.runCanceledErr = ctxErr
+				return ctxErr
+			}
+		}
 		step.result = map[string]interface{}{
 			"type":          step.Type,
 			"allow_failure": step.AllowFailure,
@@ -430,10 +498,17 @@ func (t *MultiTask) run() error {
 					lastHTTPStep = i
 				}
 
-				result, err := t.runHTTPStep(step)
+				result, err := t.runHTTPStep(step, runCtx)
 
 				for k, v := range result {
 					step.result[k] = v
+				}
+				if runCtx != nil && runCtx.Err() != nil {
+					t.duration = time.Since(now)
+					t.lastStep = lastStep
+					t.lastHTTPStep = lastHTTPStep
+					t.runCanceledErr = runCtx.Err()
+					return runCtx.Err()
 				}
 				if err != nil {
 					if reason, _ := result["fail_reason"].(string); !isDestinationFailure(reason) || len(t.globalVars) == 0 {
@@ -454,7 +529,13 @@ func (t *MultiTask) run() error {
 		case stepTypeWait:
 			step.result["value"] = step.Value
 			if !isLastStepFailed {
-				time.Sleep(time.Duration(step.Value) * time.Second)
+				if sleepErr := sleepWithContext(runCtx, time.Duration(step.Value)*time.Second); sleepErr != nil {
+					t.duration = time.Since(now)
+					t.lastStep = lastStep
+					t.lastHTTPStep = lastHTTPStep
+					t.runCanceledErr = sleepErr
+					return sleepErr
+				}
 			}
 		default:
 			return errors.New("step type should be wait or http")

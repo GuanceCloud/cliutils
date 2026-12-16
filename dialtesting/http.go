@@ -130,6 +130,7 @@ type httpRuntimePolicy struct {
 	resolvedIPValidator func(context.Context, net.IP) error
 	disableRedirect     bool
 	lookupIPAddrFn      func(context.Context, string) ([]net.IPAddr, error)
+	parentRunCtx        context.Context
 	activeRunCtx        context.Context
 }
 
@@ -209,6 +210,25 @@ func (t *HTTPTask) lookupIPAddr(ctx context.Context, host string) ([]net.IPAddr,
 		}
 	}
 	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// SetRunContext binds an optional parent context to constrain HTTP request
+// deadlines and honor cancellation (for example, debug timeouts or shutdown).
+func (t *HTTPTask) SetRunContext(ctx context.Context) {
+	p := t.ensureRuntimePolicy()
+	p.mu.Lock()
+	p.parentRunCtx = ctx
+	p.mu.Unlock()
+}
+
+func (t *HTTPTask) getParentRunContext() context.Context {
+	p := t.loadRuntimePolicy()
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.parentRunCtx
 }
 
 func (t *HTTPTask) setActiveRunContext(ctx context.Context) {
@@ -511,6 +531,7 @@ func (t *HTTPTask) run() error {
 		tlsHandshake time.Time
 		body      io.Reader
 		runClient *http.Client
+		baseCtx   context.Context
 		runCtx    context.Context
 		cancelRun context.CancelFunc
 	)
@@ -566,10 +587,18 @@ func (t *HTTPTask) run() error {
 		goto result
 	}
 
+	baseCtx = t.getParentRunContext()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err = baseCtx.Err(); err != nil {
+		goto result
+	}
+
 	if t.httpTimeout > 0 {
-		runCtx, cancelRun = context.WithTimeout(context.Background(), t.httpTimeout)
+		runCtx, cancelRun = context.WithTimeout(baseCtx, t.httpTimeout)
 	} else {
-		runCtx, cancelRun = context.WithCancel(context.Background())
+		runCtx, cancelRun = context.WithCancel(baseCtx)
 	}
 	defer cancelRun()
 	t.setActiveRunContext(runCtx)
