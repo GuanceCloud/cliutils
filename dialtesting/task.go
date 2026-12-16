@@ -7,6 +7,7 @@
 package dialtesting
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -198,6 +199,46 @@ type Task struct {
 	option           map[string]string
 	fm               template.FuncMap
 	beforeRun        func(*Task) error
+	runCtx           *taskRunContext
+}
+
+type taskRunContext struct {
+	mu  sync.RWMutex
+	ctx context.Context
+}
+
+var taskRunCtxInitMu sync.Mutex
+
+func (t *Task) setParentRunContext(ctx context.Context) {
+	if t == nil {
+		return
+	}
+	taskRunCtxInitMu.Lock()
+	rc := t.runCtx
+	if rc == nil {
+		rc = &taskRunContext{}
+		t.runCtx = rc
+	}
+	taskRunCtxInitMu.Unlock()
+
+	rc.mu.Lock()
+	rc.ctx = ctx
+	rc.mu.Unlock()
+}
+
+func (t *Task) getParentRunContext() context.Context {
+	if t == nil {
+		return nil
+	}
+	taskRunCtxInitMu.Lock()
+	rc := t.runCtx
+	taskRunCtxInitMu.Unlock()
+	if rc == nil {
+		return nil
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	return rc.ctx
 }
 
 type TaskConfig struct {

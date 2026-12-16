@@ -289,6 +289,8 @@ func (t *WebsocketTask) clear() {
 	t.reqCost = 0
 	t.reqDNSCost = 0
 	t.reqError = ""
+	t.resp = nil
+	t.responseMessage = ""
 	t.sslCertNotBefore = 0
 	t.sslCertNotAfter = 0
 }
@@ -308,8 +310,24 @@ func (t *WebsocketTask) extractCertificateInfo(conn net.Conn) {
 	}
 }
 
+// SetRunContext binds an optional parent context to constrain WebSocket
+// dial, upgrade, and message exchange deadlines and cancellation.
+func (t *WebsocketTask) SetRunContext(ctx context.Context) {
+	t.initTask()
+	t.setParentRunContext(ctx)
+}
+
 func (t *WebsocketTask) run() error {
-	ctx, cancel := context.WithTimeout(context.Background(), t.timeout)
+	baseCtx := t.getParentRunContext()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		t.reqError = err.Error()
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(baseCtx, t.timeout)
 	defer cancel()
 
 	hostIP := net.ParseIP(t.hostname)
@@ -317,20 +335,18 @@ func (t *WebsocketTask) run() error {
 
 	if hostIP == nil { // host name
 		start := time.Now()
-		ips, err := net.LookupIP(t.hostname)
+		var (
+			ips []net.IP
+			err error
+		)
+		if t.getParentRunContext() != nil {
+			ips, err = net.DefaultResolver.LookupIP(ctx, "ip", t.hostname)
+		} else {
+			ips, err = net.LookupIP(t.hostname)
+		}
 		if err != nil {
 			t.reqError = err.Error()
 			return nil
-		} else {
-			if len(ips) == 0 {
-				err := fmt.Errorf("invalid host: %s, found no ip record", t.hostname)
-				t.reqError = err.Error()
-				return nil
-			} else {
-				t.reqDNSCost = time.Since(start)
-				hostIP = ips[0] // TODO: support mutiple ip for one host
-				dialTarget = net.JoinHostPort(hostIP.String(), t.parsedURL.Port())
-			}
 		}
 		if len(ips) == 0 {
 			err := fmt.Errorf("invalid host: %s, found no ip record", t.hostname)
@@ -338,8 +354,8 @@ func (t *WebsocketTask) run() error {
 			return nil
 		}
 		t.reqDNSCost = time.Since(start)
-		// nolint
-		hostIP = ips[0] // TODO: support mutiple ip for one host
+		hostIP = ips[0]
+		dialTarget = net.JoinHostPort(hostIP.String(), t.parsedURL.Port())
 	}
 
 	header := t.getHeader()
@@ -350,9 +366,21 @@ func (t *WebsocketTask) run() error {
 	}
 
 	// Create a dialer with appropriate TLS configuration
+	var stopDialCancel func() bool
+	defer func() {
+		if stopDialCancel != nil {
+			stopDialCancel()
+		}
+	}()
 	dialer := *websocket.DefaultDialer // Create a copy to avoid modifying the global default
-	dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, dialTarget)
+	dialer.NetDialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(dialCtx, network, dialTarget)
+		if err == nil {
+			stopDialCancel = context.AfterFunc(ctx, func() {
+				_ = conn.Close()
+			})
+		}
+		return conn, err
 	}
 
 	// For wss scheme, we need to set InsecureSkipVerify to true for self-signed certificates
@@ -388,11 +416,34 @@ func (t *WebsocketTask) run() error {
 		}
 	}
 
-	t.getMessage(c)
+	t.getMessage(ctx, c)
 	return nil
 }
 
-func (t *WebsocketTask) getMessage(c *websocket.Conn) {
+func (t *WebsocketTask) getMessage(ctx context.Context, c *websocket.Conn) {
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := c.SetWriteDeadline(deadline); err != nil {
+				t.reqError = err.Error()
+				return
+			}
+			if err := c.SetReadDeadline(deadline); err != nil {
+				t.reqError = err.Error()
+				return
+			}
+		}
+		stopCancel := context.AfterFunc(ctx, func() {
+			if uc := c.UnderlyingConn(); uc != nil {
+				_ = uc.Close()
+			}
+		})
+		defer stopCancel()
+		if err := ctx.Err(); err != nil {
+			t.reqError = err.Error()
+			return
+		}
+	}
+
 	err := c.WriteMessage(websocket.TextMessage, []byte(t.Message))
 	if err != nil {
 		t.reqError = err.Error()
