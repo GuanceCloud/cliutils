@@ -211,3 +211,33 @@ func TestParseResourceSpansSelectSpanAttrs(t *testing.T) {
 	require.Equal(t, "yes", batches[0][0].Get("extracted"))
 	require.Contains(t, batches[0][0].Get(DefaultTraceMessageField), "scope.key")
 }
+
+func TestParseResourceSpansRuntimeID(t *testing.T) {
+	attrs := func(id string) []*common.KeyValue {
+		return []*common.KeyValue{{Key: DefaultTraceRuntimeIDField, Value: stringValue(id)}}
+	}
+	for _, tc := range []struct {
+		name          string
+		resourceAttrs []*common.KeyValue
+		want          []any
+	}{
+		{"span fallback", nil, []any{"first", nil, "third", nil}},
+		{"empty resource ID", attrs(""), []any{"first", nil, "third", nil}},
+		{"resource takes precedence", attrs("shared"), []any{"shared", "shared", "shared", "shared"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batches := ParseResourceSpans([]*trace.ResourceSpans{{
+				Resource: &resource.Resource{Attributes: tc.resourceAttrs},
+				ScopeSpans: []*trace.ScopeSpans{
+					{Spans: []*trace.Span{{Attributes: attrs("first")}, {}}},
+					{Spans: []*trace.Span{{Attributes: attrs("third")}, {}}},
+				},
+			}}, TracesParserOptions{})
+			require.Len(t, batches, 1)
+			require.Len(t, batches[0], len(tc.want))
+			for i, pt := range batches[0] {
+				require.Equal(t, tc.want[i], pt.Get(DefaultTraceRuntimeIDField), "span %d", i)
+			}
+		})
+	}
+}
