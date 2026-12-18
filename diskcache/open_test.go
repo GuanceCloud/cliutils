@@ -182,6 +182,39 @@ func TestOpen(t *T.T) {
 	})
 }
 
+func TestOpenIgnoresNestedCacheAndForeignPosition(t *T.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "child")
+	child, err := Open(WithPath(nested), WithPosUpdate(0, 0))
+	require.NoError(t, err)
+	require.NoError(t, child.Put([]byte("first")))
+	require.NoError(t, child.Put([]byte("second")))
+	require.NoError(t, child.Rotate())
+	require.NoError(t, child.Get(nil))
+	require.NoError(t, child.Close())
+
+	// Older versions could record the child's file in the parent's checkpoint.
+	checkpoint, err := os.ReadFile(filepath.Join(nested, ".pos"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".pos"), checkpoint, 0o600))
+	other := filepath.Join(dir, "data.tmp")
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+
+	parent, err := Open(WithPath(dir))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, parent.Close()) })
+	require.ErrorIs(t, parent.Get(nil), ErrNoData)
+	require.FileExists(t, other)
+
+	reopened, err := Open(WithPath(nested))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+	require.NoError(t, reopened.Get(func(data []byte) error {
+		assert.Equal(t, "second", string(data))
+		return nil
+	}))
+}
+
 func TestClose(t *T.T) {
 	t.Run("multl-close", func(t *T.T) {
 		p := t.TempDir()

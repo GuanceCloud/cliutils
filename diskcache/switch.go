@@ -29,37 +29,36 @@ func (c *DiskCache) loadUnfinishedFile() error {
 		return nil
 	}
 
-	// check file's healty
-	if _, err := os.Stat(string(pos.Name)); err != nil { // not exist
-		if err := c.pos.reset(); err != nil {
-			return NewCacheError(OpPos, err, "failed_to_reset_position_after_missing_file").
-				WithPath(c.path).WithFile(c.pos.fname)
-		}
-
-		return nil
+	// Only the head of this queue can have a partially consumed batch.
+	if len(c.dataFiles) == 0 || string(pos.Name) != c.dataFiles[0] {
+		return c.pos.reset()
 	}
 
-	// invalid .pos, ignored
-	if pos.Seek <= 0 && pos.Name == nil {
-		return nil
+	if err := c.openReadFile(c.dataFiles[0], pos.Seek); err != nil {
+		return err
 	}
+	c.pos.Name = pos.Name
+	c.pos.Seek = pos.Seek
+	return nil
+}
 
-	fd, err := os.OpenFile(string(pos.Name), os.O_RDONLY, c.filePerms)
+func (c *DiskCache) openReadFile(name string, offset int64) error {
+	fd, err := os.OpenFile(name, os.O_RDONLY, c.filePerms)
 	if err != nil {
-		return WrapFileOperationError(OpOpen, err, c.path, string(pos.Name)).
-			WithDetails(fmt.Sprintf("failed_to_open_position_file: seek=%d", pos.Seek))
+		return WrapFileOperationError(OpOpen, err, c.path, name).
+			WithDetails(fmt.Sprintf("failed_to_open_read_file: seek=%d", offset))
 	}
 
-	if _, err := fd.Seek(pos.Seek, io.SeekStart); err != nil {
-		return WrapFileOperationError(OpSeek, err, c.path, string(pos.Name)).
-			WithDetails(fmt.Sprintf("failed_to_seek_to_position: seek=%d", pos.Seek))
+	if offset != 0 {
+		if _, err := fd.Seek(offset, io.SeekStart); err != nil {
+			_ = fd.Close()
+			return WrapFileOperationError(OpSeek, err, c.path, name).
+				WithDetails(fmt.Sprintf("failed_to_seek_to_position: seek=%d", offset))
+		}
 	}
 
 	c.rfd = fd
-	c.curReadfile = string(pos.Name)
-	c.pos.Name = pos.Name
-	c.pos.Seek = pos.Seek
-
+	c.curReadfile = name
 	return nil
 }
 
@@ -78,17 +77,11 @@ func (c *DiskCache) doSwitchNextFile() error {
 
 	if len(c.dataFiles) == 0 {
 		return nil
-	} else {
-		c.curReadfile = c.dataFiles[0]
 	}
 
-	fd, err := os.OpenFile(c.curReadfile, os.O_RDONLY, c.filePerms)
-	if err != nil {
-		return WrapFileOperationError(OpOpen, err, c.path, c.curReadfile).
-			WithDetails(fmt.Sprintf("failed_to_open_next_read_file: available_files=%v", c.dataFiles))
+	if err := c.openReadFile(c.dataFiles[0], 0); err != nil {
+		return err
 	}
-
-	c.rfd = fd
 
 	if fi, err := c.rfd.Stat(); err != nil {
 		return WrapFileOperationError(OpStat, err, c.path, c.curReadfile).

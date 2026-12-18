@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/GuanceCloud/cliutils/logger"
@@ -147,33 +147,9 @@ func (c *DiskCache) doOpen() error {
 			WithPath(c.path).WithFile(c.curWriteFile)
 	}
 
-	// list files under @path
-	if err := filepath.Walk(c.path,
-		func(path string, fi os.FileInfo, err error) error {
-			if err != nil {
-				return NewCacheError(OpOpen, err, "failed_to_walk_directory").
-					WithPath(c.path).WithFile(path)
-			}
-
-			if fi.IsDir() {
-				return nil
-			}
-
-			switch filepath.Base(path) {
-			case ".lock", ".pos": // ignore them
-			case "data": // not rotated writing file, do not count on sizeVec.
-			default:
-				c.size.Add(fi.Size())
-				sizeVec.WithLabelValues(c.path).Add(float64(fi.Size()))
-				c.dataFiles = append(c.dataFiles, path)
-			}
-
-			return nil
-		}); err != nil {
+	if err := c.loadDataFiles(); err != nil {
 		return err
 	}
-
-	sort.Strings(c.dataFiles) // make file-name sorted for FIFO Get()
 	l.Infof("on open loaded %d files", len(c.dataFiles))
 	datafilesVec.WithLabelValues(c.path).Set(float64(len(c.dataFiles)))
 
@@ -183,6 +159,34 @@ func (c *DiskCache) doOpen() error {
 			return NewCacheError(OpOpen, err, "failed_to_load_position_file").
 				WithPath(c.path)
 		}
+	}
+
+	return nil
+}
+
+func (c *DiskCache) loadDataFiles() error {
+	// ReadDir returns batches in filename order and never enters nested queues.
+	entries, err := os.ReadDir(c.path)
+	if err != nil {
+		return NewCacheError(OpOpen, err, "failed_to_read_directory").WithPath(c.path)
+	}
+	for _, entry := range entries {
+		seq, ok := strings.CutPrefix(entry.Name(), "data.")
+		if !ok || len(seq) != 32 || !entry.Type().IsRegular() {
+			continue
+		}
+		if _, err := strconv.ParseUint(seq, 10, 63); err != nil {
+			continue
+		}
+
+		path := filepath.Join(c.path, entry.Name())
+		fi, err := entry.Info()
+		if err != nil {
+			return WrapFileOperationError(OpStat, err, c.path, path)
+		}
+		c.size.Add(fi.Size())
+		sizeVec.WithLabelValues(c.path).Add(float64(fi.Size()))
+		c.dataFiles = append(c.dataFiles, path)
 	}
 
 	return nil
