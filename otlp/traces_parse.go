@@ -203,7 +203,7 @@ func ParseResourceSpans(resourceSpans []*trace.ResourceSpans, opts TracesParserO
 
 	batches := make([]TraceBatch, 0, len(resourceSpans))
 	for _, resourceSpan := range resourceSpans {
-		serviceName, runtimeID := serviceAndRuntimeFromResource(resourceSpan.GetResource().GetAttributes(), opts.UnknownService)
+		serviceName, resourceRuntimeID := serviceAndRuntimeFromResource(resourceSpan.GetResource().GetAttributes(), opts.UnknownService)
 		resourceAttrMap := AttributesToStringMap(resourceSpan.GetResource().GetAttributes(), StringMapOptions{})
 
 		var batch TraceBatch
@@ -250,6 +250,7 @@ func ParseResourceSpans(resourceSpans []*trace.ResourceSpans, opts TracesParserO
 				if baseService != "" {
 					kvs = kvs.SetTag(opts.ServiceTag, baseService).AddTag(opts.BaseServiceTag, serviceName)
 				}
+				runtimeID := resourceRuntimeID
 				if runtimeID == "" {
 					runtimeID = runtimeIDFromAttributes(spanAttrs)
 				}
