@@ -48,7 +48,7 @@ func (c *DiskCache) Put(data []byte) error {
 			return WrapPutError(ErrCacheFull, c.path, len(data)).WithDetails("filo_drop_policy")
 		}
 
-		if err := c.dropBatch(); err != nil {
+		if err := c.dropBatch(data); err != nil {
 			return WrapPutError(err, c.path, len(data)).WithDetails("failed_to_drop_batch")
 		}
 	}

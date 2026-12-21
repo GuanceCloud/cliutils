@@ -120,7 +120,6 @@ func TestConcurrentPutGet(t *T.T) {
 	var (
 		mb     = int64(1 << 20)
 		sample = make([]byte, 32*1024) // 32KB
-		eof    = 0
 		reg    = prometheus.NewRegistry()
 	)
 
@@ -156,6 +155,7 @@ func TestConcurrentPutGet(t *T.T) {
 
 	fnGet := func(c *DiskCache, idx int) {
 		defer wg.Done()
+		eof := 0
 		nget := 0
 		readBytes := 0
 		exceed100ms := 0
